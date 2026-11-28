@@ -994,7 +994,7 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
 
 #[no_mangle]
 pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridge_nativeProbeDevice(
-    env: JNIEnv,
+    mut env: JNIEnv,
     _class: JClass,
     serial_jstr: JString,
 ) -> jint {
