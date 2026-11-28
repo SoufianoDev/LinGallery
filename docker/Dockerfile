@@ -14,6 +14,8 @@ RUN \
     pkg-config \
     libfuse3-dev \
     libusb-1.0-0-dev \
+    libglib2.0-dev \
+    libudev-dev \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=rust-stage /usr/local/cargo /usr/local/cargo

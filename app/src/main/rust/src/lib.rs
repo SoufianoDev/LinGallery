@@ -1,6 +1,7 @@
 mod device_watcher;
 mod image_pipeline;
 pub mod lin_logger;
+mod gvfs_mtp;
 mod mtp_bridge;
 mod memory_manager;
 mod svg_pipeline;

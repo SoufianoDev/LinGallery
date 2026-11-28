@@ -1,0 +1,234 @@
+use anyhow::{anyhow, Context, Result};
+use futures::channel::oneshot;
+use gio::prelude::*;
+
+const MOUNT_TRACKER_NAME: &str = "org.gtk.vfs.Daemon";
+const MOUNT_TRACKER_PATH: &str = "/org/gtk/vfs/mounttracker";
+const MOUNT_TRACKER_INTERFACE: &str = "org.gtk.vfs.MountTracker";
+const FILE_ATTRIBUTES: &str = "standard::name,standard::type,standard::size,standard::content-type,time::modified,time::modified-usec";
+
+#[derive(Clone, Debug)]
+pub struct GvfsMtpDevice {
+    pub host: String,
+    pub root_uri: String,
+    pub display_name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct GvfsEntry {
+    pub name: String,
+    pub uri: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_ms: u64,
+    pub content_type: String,
+}
+
+impl GvfsMtpDevice {
+    pub async fn discover(serial: &str) -> Result<Self> {
+        let hosts = host_candidates(serial).await?;
+        let connection = gio::bus_get_sync(
+            gio::BusType::Session,
+            None::<&gio::Cancellable>,
+        ).context("Cannot connect to the session D-Bus")?;
+
+        let reply = connection.call_sync(
+            Some(MOUNT_TRACKER_NAME),
+            MOUNT_TRACKER_PATH,
+            MOUNT_TRACKER_INTERFACE,
+            "ListMounts",
+            None,
+            None,
+            gio::DBusCallFlags::NONE,
+            5_000,
+            None::<&gio::Cancellable>,
+        ).context("Cannot query the GVFS mount registry")?;
+
+        let mounts = reply.child_value(0);
+        for index in 0..mounts.n_children() {
+            let mount = mounts.child_value(index);
+            let mount_spec = mount.child_value(10);
+            let properties = mount_spec.child_value(1);
+            let dictionary = glib::VariantDict::new(Some(&properties));
+            let Some(mount_type) = dictionary.lookup::<Vec<u8>>("type").ok().flatten()
+                .and_then(|bytes| string_from_bytes(&bytes))
+            else {
+                continue;
+            };
+            if mount_type != "mtp" {
+                continue;
+            }
+
+            let Some(host) = dictionary.lookup::<Vec<u8>>("host").ok().flatten()
+                .and_then(|bytes| string_from_bytes(&bytes))
+            else {
+                continue;
+            };
+            if !host_matches(&hosts, &host) {
+                continue;
+            }
+
+            let display_name = mount.child_value(0)
+                .get::<String>()
+                .unwrap_or_else(|_| "MTP device".to_string());
+            return Ok(Self {
+                root_uri: root_uri_for_host(&host),
+                host,
+                display_name,
+            });
+        }
+
+        Err(anyhow!(
+            "No active GVFS MTP mount matches USB serial {serial}; open the device in a GVFS-based file manager first"
+        ))
+    }
+
+}
+
+fn string_from_bytes(bytes: &[u8]) -> Option<String> {
+    let value = String::from_utf8_lossy(bytes).trim_end_matches('\0').to_owned();
+    (!value.is_empty()).then_some(value)
+}
+
+fn host_matches(candidates: &[String], host: &str) -> bool {
+    candidates.iter().any(|candidate| candidate == host)
+}
+
+fn root_uri_for_host(host: &str) -> String {
+    let escaped_host = glib::uri_escape_string(host, Some(""), false);
+    format!("mtp://{escaped_host}")
+}
+
+async fn host_candidates(serial: &str) -> Result<Vec<String>> {
+    let devices = nusb::list_devices()
+        .await
+        .context("Cannot enumerate USB device identities")?;
+
+    let info = devices.into_iter()
+        .find(|device| device.serial_number() == Some(serial))
+        .ok_or_else(|| anyhow!("USB device with serial {serial} is no longer present"))?;
+
+    let mut candidates = Vec::with_capacity(3);
+    if let Ok(device) = udev::Device::from_syspath(info.sysfs_path()) {
+        if let Some(value) = device.property_value("ID_SERIAL") {
+            let value = value.to_string_lossy().into_owned();
+            if !value.is_empty() {
+                candidates.push(value);
+            }
+        }
+    }
+
+    candidates.push(serial.to_string());
+    candidates.push(format!("[usb:{:03},{:03}]", info.busnum(), info.device_address()));
+    candidates.sort();
+    candidates.dedup();
+    Ok(candidates)
+}
+
+pub fn enumerate_children(uri: &str, cancellable: &gio::Cancellable) -> Result<Vec<GvfsEntry>> {
+    let context = glib::MainContext::new();
+    context.block_on(async {
+        let directory = gio::File::for_uri(uri);
+        let (sender, receiver) = oneshot::channel();
+        directory.enumerate_children_async(
+            FILE_ATTRIBUTES,
+            gio::FileQueryInfoFlags::NONE,
+            glib::Priority::DEFAULT,
+            Some(cancellable),
+            move |result| {
+                let _ = sender.send(result);
+            },
+        );
+
+        let enumerator = receiver.await
+            .map_err(|_| anyhow!("GIO directory enumeration callback was dropped"))?
+            .context("GVFS could not open the MTP directory")?;
+
+        let mut entries = Vec::new();
+        loop {
+            if cancellable.is_cancelled() {
+                return Err(anyhow!("MTP enumeration cancelled"));
+            }
+
+            let (sender, receiver) = oneshot::channel();
+            enumerator.next_files_async(
+                128,
+                glib::Priority::DEFAULT,
+                Some(cancellable),
+                move |result| {
+                    let _ = sender.send(result);
+                },
+            );
+
+            let batch = receiver.await
+                .map_err(|_| anyhow!("GIO batch callback was dropped"))?
+                .context("GVFS failed while reading an MTP directory batch")?;
+            if batch.is_empty() {
+                break;
+            }
+
+            for info in batch {
+                let name = info.name().to_string_lossy().into_owned();
+                let child = enumerator.child(&info);
+                let modified_ms = u64::from(info.attribute_uint32("time::modified")) * 1_000
+                    + u64::from(info.attribute_uint32("time::modified-usec")) / 1_000;
+                entries.push(GvfsEntry {
+                    name,
+                    uri: child.uri().to_string(),
+                    is_dir: info.file_type() == gio::FileType::Directory,
+                    size: info.size().max(0) as u64,
+                    modified_ms,
+                    content_type: info.content_type()
+                        .map(|value| value.to_string())
+                        .unwrap_or_default(),
+                });
+            }
+        }
+
+        enumerator.close(Some(cancellable))
+            .context("GVFS failed to close the MTP directory enumerator")?;
+        Ok(entries)
+    })
+}
+
+pub fn read_range(
+    uri: &str,
+    offset: u64,
+    length: usize,
+    cancellable: &gio::Cancellable,
+) -> Result<Vec<u8>> {
+    let offset = i64::try_from(offset).context("MTP read offset exceeds the GIO range")?;
+    let file = gio::File::for_uri(uri);
+    let stream = file.read(Some(cancellable))
+        .context("GVFS could not open the MTP file for reading")?;
+    stream.seek(offset, gio::SeekType::Set, Some(cancellable))
+        .context("GVFS could not seek within the MTP file")?;
+    let bytes = stream.read_bytes(length, Some(cancellable))
+        .context("GVFS failed to read the MTP file range")?;
+    Ok(bytes.as_ref().to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn gvfs_host_matching_is_exact() {
+        let candidates = vec!["usb-device-serial".to_string(), "[usb:001,007]".to_string()];
+        assert!(super::host_matches(&candidates, "usb-device-serial"));
+        assert!(super::host_matches(&candidates, "[usb:001,007]"));
+        assert!(!super::host_matches(&candidates, "usb-device"));
+    }
+
+    #[test]
+    fn gvfs_storage_uri_escapes_legacy_usb_host() {
+        assert_eq!(
+            super::root_uri_for_host("[usb:001,007]"),
+            "mtp://%5Busb%3A001%2C007%5D"
+        );
+    }
+
+    #[test]
+    fn gvfs_mount_spec_bytes_decode_as_null_terminated_strings() {
+        assert_eq!(super::string_from_bytes(b"mtp\0"), Some("mtp".to_string()));
+        assert_eq!(super::string_from_bytes(b""), None);
+    }
+}

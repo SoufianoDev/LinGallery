@@ -1,28 +1,24 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use crate::lin_log;
-
 use std::ffi::OsStr;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc, Once};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
+use crate::gvfs_mtp::{self, GvfsEntry, GvfsMtpDevice};
+use crate::lin_log;
 use fuser::{
-    AccessFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
-    INodeNo, LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty,
-    ReplyEntry, ReplyOpen, Request,
+    AccessFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
+    Generation, INodeNo, LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, Request,
 };
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
 use mtp_rs::mtp::MtpDevice;
-#[cfg(target_os = "linux")]
-use nusb;
-use mtp_rs::ptp::{DevicePropertyCode, ObjectFormatCode, PropertyDataType, PropertyValue};
-use mtp_rs::{ObjectHandle, StorageId};
-use mtp_rs::ptp::OperationCode;
-use tokio::sync::Semaphore;
-use mtp_rs::ptp::ObjectInfo;
+use tokio::sync::{Notify, Semaphore};
 
 pub const MTP_OK: jint = 0;
 pub const MTP_ERR_PERMISSION: jint = 1;
@@ -31,9 +27,22 @@ pub const MTP_ERR_MOUNT: jint = 3;
 pub const MTP_ERR_ANDROID_NO_STORAGE: jint = 4;
 pub const MTP_ERR_GENERIC: jint = -1;
 pub const MTP_ERR_SAMSUNG_RESTRICTED: jint = 5;
+pub const MTP_ERR_PROVIDER_UNAVAILABLE: jint = 6;
 
 const TTL: Duration = Duration::from_secs(5);
 const ROOT_INO: u64 = 1;
+const MAX_DEPTH: u32 = 10;
+const PITS_WORKERS: usize = 2;
+
+fn mtp_runtime() -> &'static tokio::runtime::Runtime {
+    use std::sync::OnceLock;
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("MTP runtime"))
+}
 
 fn mtp_io_sem() -> &'static Semaphore {
     use std::sync::OnceLock;
@@ -41,18 +50,11 @@ fn mtp_io_sem() -> &'static Semaphore {
     SEM.get_or_init(|| Semaphore::new(4))
 }
 
-fn mtp_runtime() -> &'static tokio::runtime::Runtime {
-    use std::sync::OnceLock;
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| tokio::runtime::Runtime::new().expect("tokio runtime"))
-}
-
 #[derive(Clone)]
 struct InodeEntry {
     parent_ino: u64,
     name: String,
-    storage_id: StorageId,
-    object_handle: Option<ObjectHandle>,
+    uri: Option<String>,
     is_dir: bool,
     size: u64,
     mtime: u64,
@@ -68,18 +70,14 @@ impl InodeManager {
     fn new() -> Self {
         let mut entries = HashMap::new();
         let mut children = HashMap::new();
-        entries.insert(
-            ROOT_INO,
-            InodeEntry {
-                parent_ino: 0,
-                name: String::new(),
-                storage_id: StorageId::ALL,
-                object_handle: None,
-                is_dir: true,
-                size: 0,
-                mtime: 0,
-            },
-        );
+        entries.insert(ROOT_INO, InodeEntry {
+            parent_ino: 0,
+            name: String::new(),
+            uri: None,
+            is_dir: true,
+            size: 0,
+            mtime: 0,
+        });
         children.insert(ROOT_INO, Vec::new());
         Self { next_ino: ROOT_INO + 1, entries, children }
     }
@@ -94,21 +92,17 @@ impl InodeManager {
         self.entries.get(&ino).cloned()
     }
 
-    fn add_storage(&mut self, name: &str, storage_id: StorageId) -> u64 {
+    fn add_storage(&mut self, name: &str) -> u64 {
         let ino = self.alloc();
-        self.entries.insert(
-            ino,
-            InodeEntry {
-                parent_ino: ROOT_INO,
-                name: name.to_string(),
-                storage_id,
-                object_handle: None,
-                is_dir: true,
-                size: 0,
-                mtime: 0,
-            },
-        );
-        self.children.get_mut(&ROOT_INO).unwrap().push((name.to_string(), ino));
+        self.entries.insert(ino, InodeEntry {
+            parent_ino: ROOT_INO,
+            name: name.to_string(),
+            uri: None,
+            is_dir: true,
+            size: 0,
+            mtime: 0,
+        });
+        self.children.get_mut(&ROOT_INO).expect("root inode").push((name.to_string(), ino));
         self.children.insert(ino, Vec::new());
         ino
     }
@@ -117,26 +111,21 @@ impl InodeManager {
         &mut self,
         parent_ino: u64,
         name: &str,
-        storage_id: StorageId,
-        object_handle: Option<ObjectHandle>,
+        uri: Option<String>,
         is_dir: bool,
         size: u64,
         mtime: u64,
     ) -> u64 {
         let ino = self.alloc();
-        self.entries.insert(
-            ino,
-            InodeEntry {
-                parent_ino,
-                name: name.to_string(),
-                storage_id,
-                object_handle,
-                is_dir,
-                size,
-                mtime,
-            },
-        );
-        self.children.get_mut(&parent_ino).unwrap().push((name.to_string(), ino));
+        self.entries.insert(ino, InodeEntry {
+            parent_ino,
+            name: name.to_string(),
+            uri,
+            is_dir,
+            size,
+            mtime,
+        });
+        self.children.get_mut(&parent_ino).expect("parent inode").push((name.to_string(), ino));
         if is_dir {
             self.children.insert(ino, Vec::new());
         }
@@ -146,33 +135,17 @@ impl InodeManager {
     fn children_of(&self, ino: u64) -> Vec<(String, u64)> {
         self.children.get(&ino).cloned().unwrap_or_default()
     }
-}
 
-#[derive(Debug, Clone)]
-struct ValidationStats {
-    total_raw: usize,
-    duplicates_removed: usize,
-    orphans_repaired: usize,
-    synthetic_dirs_created: usize,
-    zero_size_filtered: usize,
-    impossible_dates_filtered: usize,
-    restricted_mode: bool,
-}
-
-#[derive(Clone)]
-struct ValidatedIndex {
-    objects: Vec<ObjectInfo>,
-    parent_cache: HashMap<u32, PathBuf>,
-    #[allow(dead_code)]
-    obj_map: HashMap<u32, ObjectInfo>,
-    stats: ValidationStats,
+    fn storage_ino(&self, name: &str) -> Option<u64> {
+        self.children_of(ROOT_INO).into_iter()
+            .find(|(storage_name, _)| storage_name == name)
+            .map(|(_, ino)| ino)
+    }
 }
 
 #[derive(Clone, Debug)]
 struct ImageRecord {
-    handle: u32,
-    storage_id: u32,
-    parent_handle: u32,
+    uri: String,
     filename: String,
     size: u64,
     mtime: u64,
@@ -180,56 +153,59 @@ struct ImageRecord {
 }
 
 pub struct SharedFsState {
-    pub inodes: Mutex<InodeManager>,
+    inodes: Mutex<InodeManager>,
 }
 
 impl SharedFsState {
-    pub fn add_records(&self, records: &[ImageRecord], mount_path: &Path) {
+    fn new(storages: &[GvfsEntry]) -> Self {
+        let mut inodes = InodeManager::new();
+        for storage in storages.iter().filter(|entry| entry.is_dir) {
+            inodes.add_storage(&storage.name);
+        }
+        Self { inodes: Mutex::new(inodes) }
+    }
+
+    fn add_records(&self, records: &[ImageRecord], mount_path: &Path) {
         let mut inodes = self.inodes.lock().unwrap();
-        for rec in records {
-            let relative = rec.virtual_path
-                .strip_prefix(mount_path)
-                .unwrap_or(&rec.virtual_path)
-                .to_string_lossy()
-                .to_string();
-            let segments: Vec<&str> = relative.split('/')
-                .filter(|s| !s.is_empty()).collect();
-            let segs = if segments.len() > 1 { &segments[1..] } else { &[] };
-            let mut cur = storage_ino(rec.storage_id, &inodes);
-            for (i, seg) in segs.iter().enumerate() {
-                let is_last = i == segs.len() - 1;
-                if let Some((_, ino)) = inodes
-                    .children_of(cur).iter()
-                    .find(|(n, _)| n == seg)
-                {
-                    cur = *ino;
-                } else if is_last {
+        for record in records {
+            let Ok(relative) = record.virtual_path.strip_prefix(mount_path) else {
+                continue;
+            };
+            let segments: Vec<String> = relative.components()
+                .filter_map(|component| match component {
+                    std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect();
+            if segments.len() < 2 {
+                continue;
+            }
+
+            let Some(mut current) = inodes.storage_ino(&segments[0]) else {
+                continue;
+            };
+            for (index, segment) in segments.iter().enumerate().skip(1) {
+                let is_file = index == segments.len() - 1;
+                let existing = inodes.children_of(current).into_iter()
+                    .find(|(name, _)| name == segment)
+                    .map(|(_, ino)| ino);
+                if let Some(ino) = existing {
+                    current = ino;
+                } else if is_file {
                     inodes.add_object(
-                        cur, seg, StorageId(rec.storage_id),
-                        Some(ObjectHandle(rec.handle)), false, rec.size, rec.mtime,
+                        current,
+                        segment,
+                        Some(record.uri.clone()),
+                        false,
+                        record.size,
+                        record.mtime,
                     );
                 } else {
-                    inodes.add_object(cur, seg, StorageId(rec.storage_id), None, true, 0, 0);
-                    cur = inodes.children_of(cur).iter()
-                        .find(|(n, _)| n == seg)
-                        .map(|(_, ino)| *ino)
-                        .unwrap_or(cur);
+                    current = inodes.add_object(current, segment, None, true, 0, 0);
                 }
             }
         }
     }
-}
-
-fn storage_ino(storage_id: u32, inodes: &InodeManager) -> u64 {
-    for (ino, entry) in &inodes.entries {
-        if entry.storage_id == StorageId(storage_id)
-            && entry.is_dir
-            && entry.parent_ino == ROOT_INO
-        {
-            return *ino;
-        }
-    }
-    ROOT_INO
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -242,17 +218,17 @@ pub enum IndexState {
 impl IndexState {
     fn as_str(&self) -> &'static str {
         match self {
-            IndexState::Building => "IndexBuilding",
-            IndexState::Ready => "IndexReady",
-            IndexState::Failed => "IndexFailed",
+            Self::Building => "IndexBuilding",
+            Self::Ready => "IndexReady",
+            Self::Failed => "IndexFailed",
         }
     }
 }
 
 struct LazyGalleryFsInner {
-    device: MtpDevice,
     mount_path: PathBuf,
     shared: Arc<SharedFsState>,
+    cancellable: gio::Cancellable,
 }
 
 pub struct LazyGalleryFs {
@@ -261,21 +237,15 @@ pub struct LazyGalleryFs {
 
 impl LazyGalleryFs {
     fn new_empty(
-        device: MtpDevice,
         mount_path: PathBuf,
-        storage_info: &[(StorageId, String)],
+        storages: &[GvfsEntry],
+        cancellable: gio::Cancellable,
     ) -> Self {
-        let mut inodes = InodeManager::new();
-        for (sid, desc) in storage_info {
-            inodes.add_storage(desc, *sid);
-        }
         Self {
             inner: Arc::new(LazyGalleryFsInner {
-                device,
-                mount_path: mount_path.clone(),
-                shared: Arc::new(SharedFsState {
-                    inodes: Mutex::new(inodes),
-                }),
+                mount_path,
+                shared: Arc::new(SharedFsState::new(storages)),
+                cancellable,
             }),
         }
     }
@@ -305,746 +275,448 @@ impl LazyGalleryFs {
     }
 }
 
-fn datetime_to_ms(dt: &mtp_rs::DateTime) -> u64 {
-    let mut y = dt.year as u64;
-    let m = dt.month as u64;
-    let d = dt.day as u64;
-
-    let y_adjusted = if m <= 2 { y -= 1; y } else { y };
-    let era = y_adjusted / 400;
-    let yoe = y_adjusted - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days_since_epoch = (era * 146097 + doe) as i64 - 719468i64;
-
-    let secs = days_since_epoch * 86400
-        + (dt.hour as i64) * 3600
-        + (dt.minute as i64) * 60
-        + (dt.second as i64);
-
-    (secs * 1000) as u64
+#[derive(Clone)]
+struct StorageRoot {
+    name: String,
+    uri: String,
 }
 
-fn is_likely_hash(s: &str) -> bool {
-    s.len() >= 32 && s.chars().all(|c| c.is_ascii_hexdigit())
+#[derive(Clone)]
+struct WorkItem {
+    uri: String,
+    depth: u32,
+    name: String,
+    path: PathBuf,
+    restrict_children_to_media: bool,
 }
 
-fn image_extension(filename: &str) -> String {
-    filename
-        .rsplit_once('.')
-        .map(|(_, ext)| format!(".{}", ext.to_ascii_lowercase()))
-        .unwrap_or_default()
+pub struct MountEntry {
+    pub _session: Option<fuser::BackgroundSession>,
+    pub mount_path: PathBuf,
+    pub device_name: String,
+    pub image_index_tsv: String,
+    pub image_count: usize,
+    pub index_state: IndexState,
 }
 
-fn is_supported_image_object(obj: &ObjectInfo) -> bool {
-    if obj.is_folder() {
-        return false;
-    }
-    if obj.format.is_image() {
-        return true;
-    }
-    matches!(
-        image_extension(&obj.filename).as_str(),
-        ".png" | ".jpg" | ".jpeg" | ".webp" | ".bmp" | ".tiff" | ".tif" | ".svg"
-            | ".heic" | ".heif" | ".avif"
-    )
-}
+pub static JAVA_VM: std::sync::LazyLock<Mutex<Option<Arc<JavaVM>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
 
-const SKIP_FOLDERS: &[&str] = &["music", "documents", "movies"];
+pub static MOUNTS: std::sync::LazyLock<Mutex<HashMap<String, MountEntry>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static CANCEL_FLAGS: std::sync::LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static GIO_CANCELLABLES: std::sync::LazyLock<Mutex<HashMap<String, gio::Cancellable>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static TRACING_INIT: Once = Once::new();
 
 fn is_skipped_folder(name: &str) -> bool {
     let lower = name.to_lowercase();
-    lower.starts_with('.') || SKIP_FOLDERS.contains(&lower.as_str())
+    lower.starts_with('.')
+        || matches!(lower.as_str(), "music" | "documents" | "movies")
 }
 
-fn parent_path_is_skipped(parent_handle: u32, parent_cache: &HashMap<u32, PathBuf>, storage_root: &Path) -> bool {
-    let parent_path = match parent_cache.get(&parent_handle) {
-        Some(p) => p,
-        None => return false,
-    };
-    let relative = parent_path.strip_prefix(storage_root).unwrap_or(parent_path);
-    let components: Vec<String> = relative.components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(name) => Some(name.to_string_lossy().to_lowercase()),
-            _ => None,
-        })
-        .collect();
-
-    for comp in &components {
-        if is_skipped_folder(comp) {
-            return true;
-        }
+fn should_enqueue_folder(parent_restricts_to_media: bool, child_name: &str) -> bool {
+    if parent_restricts_to_media {
+        child_name.eq_ignore_ascii_case("media")
+    } else {
+        !is_skipped_folder(child_name)
     }
+}
 
-    if let Some(android_pos) = components.iter().position(|n| n == "android") {
-        let suffix = &components[android_pos + 1..];
-        if suffix.is_empty() || suffix[0] != "media" {
-            return true;
-        }
+fn is_supported_image(entry: &GvfsEntry) -> bool {
+    if entry.is_dir {
+        return false;
     }
+    let extension = Path::new(&entry.name).extension()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    entry.content_type.starts_with("image/")
+        || matches!(
+            extension.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tiff" | "tif"
+                | "svg" | "heic" | "heif" | "avif" | "gif" | "dng" | "cr2"
+                | "cr3" | "nef" | "arw" | "orf" | "rw2" | "raf"
+        )
+}
 
-    false
+fn record_for_entry(entry: &GvfsEntry, virtual_path: PathBuf) -> ImageRecord {
+    ImageRecord {
+        uri: entry.uri.clone(),
+        filename: entry.name.clone(),
+        size: entry.size,
+        mtime: entry.modified_ms,
+        virtual_path,
+    }
 }
 
 fn encode_image_records(records: &[ImageRecord]) -> String {
     let mut out = String::new();
-    for rec in records {
-        out.push_str(&rec.virtual_path.to_string_lossy());
+    for record in records {
+        out.push_str(&record.virtual_path.to_string_lossy());
         out.push('\t');
-        out.push_str(&rec.size.to_string());
+        out.push_str(&record.size.to_string());
         out.push('\t');
-        out.push_str(&rec.mtime.to_string());
+        out.push_str(&record.mtime.to_string());
         out.push('\t');
-        out.push_str(&rec.filename);
+        out.push_str(&record.filename);
         out.push('\t');
-        out.push_str(&image_extension(&rec.filename));
+        let extension = Path::new(&record.filename).extension()
+            .and_then(OsStr::to_str)
+            .map(|value| format!(".{}", value.to_ascii_lowercase()))
+            .unwrap_or_default();
+        out.push_str(&extension);
         out.push('\n');
     }
     out
 }
 
-async fn get_device_friendly_name(device: &MtpDevice) -> Option<String> {
-    match device.session()
-        .get_device_prop_value_typed(
-            DevicePropertyCode::Unknown(0xD402),
-            PropertyDataType::String,
-        )
-        .await
-    {
-        Ok(PropertyValue::String(name)) if !name.is_empty() => Some(name),
-        _ => None,
-    }
+type DirectoryFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Vec<GvfsEntry>, String>> + Send + 'a>>;
+
+trait DirectoryProvider: Send + Sync {
+    fn enumerate(
+        &self,
+        uri: String,
+        cancellable: gio::Cancellable,
+    ) -> DirectoryFuture<'_>;
 }
 
-async fn validate_and_repair_index(
-    raw: Vec<ObjectInfo>,
-    session: &mtp_rs::ptp::PtpSession,
-    mount_path: &Path,
-    _storage_name: &str,
-) -> ValidatedIndex {
-    let total_raw = raw.len();
-    let mut stats = ValidationStats {
-        total_raw,
-        duplicates_removed: 0,
-        orphans_repaired: 0,
-        synthetic_dirs_created: 0,
-        zero_size_filtered: 0,
-        impossible_dates_filtered: 0,
-        restricted_mode: false,
-    };
+struct GvfsProvider;
 
-    // Step 1: Dedup by handle
-    let mut seen_handles = std::collections::HashSet::<u32>::new();
-    let mut deduped: Vec<ObjectInfo> = Vec::with_capacity(raw.len());
-    for obj in raw {
-        if seen_handles.contains(&obj.handle.0) {
-            stats.duplicates_removed += 1;
-            continue;
-        }
-        seen_handles.insert(obj.handle.0);
-        deduped.push(obj);
-    }
-
-    // Step 2: Build handle→object map
-    let mut obj_map: HashMap<u32, ObjectInfo> = HashMap::with_capacity(deduped.len());
-    for obj in &deduped {
-        obj_map.insert(obj.handle.0, obj.clone());
-    }
-
-    // Step 3: Detect Samsung restricted mode
-    let non_folders: Vec<&ObjectInfo> = deduped.iter().filter(|o| !o.is_folder()).collect();
-    let total_non_folders = non_folders.len();
-    if total_non_folders > 0 {
-        let fused_count = non_folders
-            .iter()
-            .filter(|o| {
-                let code: u16 = From::from(o.format);
-                code == 0x3000 || code == 0x3001
+impl DirectoryProvider for GvfsProvider {
+    fn enumerate(
+        &self,
+        uri: String,
+        cancellable: gio::Cancellable,
+    ) -> DirectoryFuture<'_> {
+        Box::pin(async move {
+            let _permit = mtp_io_sem().acquire().await
+                .map_err(|error| format!("MTP I/O limiter closed: {error}"))?;
+            tokio::task::spawn_blocking(move || {
+                gvfs_mtp::enumerate_children(&uri, &cancellable)
             })
-            .count();
-        if fused_count as f64 / total_non_folders as f64 > 0.9 {
-            stats.restricted_mode = true;
-            lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge",
-                "Restricted mode: {}/{} non-folder objects are FUSE metadata (0x3000/0x3001)",
-                fused_count, total_non_folders,
-            );
-        }
-    }
-
-    // Step 4: Filter zero-size and impossible dates
-    let mut filtered: Vec<ObjectInfo> = Vec::with_capacity(deduped.len());
-    for obj in deduped {
-        if !obj.is_folder() && obj.size == 0 && !obj.format.is_image() {
-            stats.zero_size_filtered += 1;
-            continue;
-        }
-        if let Some(ref dt) = obj.modified {
-            if dt.year < 1970 || dt.year > 2100 {
-                stats.impossible_dates_filtered += 1;
-                continue;
-            }
-        }
-        filtered.push(obj);
-    }
-
-    // Step 5: Collect unique parent handles from non-folder objects
-    let mut parent_needed: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut path_map: HashMap<u32, PathBuf> = HashMap::new();
-    let storage_root = mount_path.to_path_buf();
-
-    for obj in &filtered {
-        if !obj.is_folder() {
-            let ph = obj.parent.0;
-            if ph != 0 && ph != 0xFFFF_FFFF {
-                parent_needed.insert(ph);
-            }
-        }
-    }
-
-    // Step 6: Pre-resolve parent paths
-    let mut chain_cache: HashMap<u32, Vec<(u32, String)>> = HashMap::new();
-    let mut orphans_to_fetch: Vec<u32> = Vec::new();
-
-    'outer: for &ph in &parent_needed {
-        let mut chain: Vec<(u32, String)> = Vec::new();
-        let mut current = ph;
-        loop {
-            if current == 0 || current == 0xFFFF_FFFF {
-                break;
-            }
-            if let Some(cached) = chain_cache.get(&current) {
-                chain.extend(cached.iter().cloned());
-                break;
-            }
-            match obj_map.get(&current) {
-                Some(obj) => {
-                    chain.push((current, obj.filename.clone()));
-                    current = obj.parent.0;
-                }
-                None => {
-                    orphans_to_fetch.push(ph);
-                    continue 'outer;
-                }
-            }
-        }
-        chain.reverse();
-        chain_cache.insert(ph, chain);
-    }
-
-    // Second pass: fetch orphan parents from device and create synthetic entries
-    let mut orphan_synthetics: Vec<ObjectInfo> = Vec::new();
-    for &ph in &orphans_to_fetch {
-        let obj = match session.get_object_info_full(ObjectHandle(ph)).await {
-            Ok(mut o) => {
-                o.handle = ObjectHandle(ph);
-                o
-            }
-            Err(_) => {
-                stats.synthetic_dirs_created += 1;
-                ObjectInfo {
-                    handle: ObjectHandle(ph),
-                    parent: ObjectHandle(0xFFFF_FFFF),
-                    filename: format!("_orphan_{}", ph),
-                    format: ObjectFormatCode::Association,
-                    storage_id: StorageId(0),
-                    ..Default::default()
-                }
-            }
-        };
-        let mut chain: Vec<(u32, String)> = Vec::new();
-        let mut current = obj.parent.0;
-        loop {
-            if current == 0 || current == 0xFFFF_FFFF {
-                break;
-            }
-            if let Some(cached) = chain_cache.get(&current) {
-                chain.extend(cached.iter().cloned());
-                break;
-            }
-            match obj_map.get(&current) {
-                Some(parent_obj) => {
-                    chain.push((current, parent_obj.filename.clone()));
-                    current = parent_obj.parent.0;
-                }
-                None => {
-                    stats.synthetic_dirs_created += 1;
-                    orphan_synthetics.push(ObjectInfo {
-                        handle: ObjectHandle(current),
-                        parent: ObjectHandle(0xFFFF_FFFF),
-                        filename: format!("_orphan_{}", current),
-                        format: ObjectFormatCode::Association,
-                        storage_id: StorageId(0),
-                        ..Default::default()
-                    });
-                    chain.push((current, format!("_orphan_{}", current)));
-                    break;
-                }
-            }
-        }
-        chain.reverse();
-        chain.push((ph, obj.filename.clone()));
-        chain_cache.insert(ph, chain);
-        obj_map.insert(ph, obj);
-    }
-
-    for syn in &orphan_synthetics {
-        let syn_ph = syn.handle.0;
-        chain_cache.entry(syn_ph).or_insert_with(|| {
-            vec![(syn_ph, syn.filename.clone())]
-        });
-        obj_map.insert(syn_ph, syn.clone());
-        filtered.push(syn.clone());
-    }
-
-    for (&ph, chain) in &chain_cache {
-        let mut path = storage_root.clone();
-        for (_, name) in chain {
-            path = path.join(name);
-        }
-        path_map.insert(ph, path);
-    }
-
-    stats.orphans_repaired = orphans_to_fetch.len();
-
-    ValidatedIndex {
-        objects: filtered,
-        parent_cache: path_map,
-        obj_map,
-        stats,
-    }
-}
-
-async fn build_fast_index<F>(
-    device: &mtp_rs::MtpDevice,
-    storage: &mtp_rs::Storage,
-    storage_name: &str,
-    mount_path: &Path,
-    cancelled: &AtomicBool,
-    on_batch: &F,
-    on_progress: Option<&(dyn Fn(usize) + Sync)>,
-    on_folder_batch: Option<&(dyn Fn(&[ImageRecord]) + Sync)>,
-) -> Vec<ImageRecord>
-where
-    F: Fn(&[ImageRecord], usize),
-{
-    let all_objects = match pits_traverse(device, storage, mount_path, storage_name, cancelled, on_progress, on_folder_batch).await {
-        Some(objs) => objs,
-        None => return Vec::new(),
-    };
-
-    let validated = validate_and_repair_index(
-        all_objects, device.session(), mount_path, storage_name,
-    ).await;
-
-    lin_log!(crate::lin_logger::LEVEL_DEBUG, "mtp_bridge",
-        "Validation: {} raw, {} dup removed, {} orphans repaired, {} synth dirs, {} zero-size filtered, restricted={}",
-        validated.stats.total_raw, validated.stats.duplicates_removed,
-        validated.stats.orphans_repaired, validated.stats.synthetic_dirs_created,
-        validated.stats.zero_size_filtered, validated.stats.restricted_mode,
-    );
-
-    if validated.objects.is_empty() {
-        lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge", "No objects after validation");
-        return Vec::new();
-    }
-
-    let total = validated.objects.len();
-    let mut rejected_logged = 0usize;
-    let storage_root = mount_path.to_path_buf();
-
-    let supported: Vec<&ObjectInfo> = validated.objects.iter()
-        .filter(|obj| {
-            if !is_supported_image_object(obj) {
-                return false;
-            }
-            if parent_path_is_skipped(obj.parent.0, &validated.parent_cache, &storage_root) {
-                if rejected_logged < 10 {
-                    rejected_logged += 1;
-                    lin_log!(crate::lin_logger::LEVEL_DEBUG, "mtp_bridge",
-                        "REJECTED[{}]: handle={}, filename='{}' (in skipped folder)",
-                        rejected_logged, obj.handle.0, obj.filename,
-                    );
-                }
-                return false;
-            }
-            true
+            .await
+            .map_err(|error| format!("GIO worker failed: {error}"))?
+            .map_err(|error| error.to_string())
         })
-        .collect();
-
-    lin_log!(crate::lin_logger::LEVEL_INFO, "mtp_bridge",
-        "build_fast_index: {} total objects, {} supported images",
-        total, supported.len(),
-    );
-
-    if supported.is_empty() {
-        lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge", "No supported images found");
-        return Vec::new();
     }
-
-    let mut by_parent: HashMap<u32, Vec<&ObjectInfo>> = HashMap::new();
-    for obj in &supported {
-        by_parent.entry(obj.parent.0).or_default().push(obj);
-    }
-
-    let mut parent_handles: Vec<u32> = by_parent.keys().copied().collect();
-    parent_handles.sort();
-
-    let parent_cache = &validated.parent_cache;
-    let mount_storage = mount_path.to_path_buf();
-
-    let mut all_records: Vec<ImageRecord> = Vec::new();
-    let mut cumulative = 0usize;
-
-    for parent_handle in parent_handles {
-        if cancelled.load(Ordering::Relaxed) { break; }
-
-        let child_objects = match by_parent.get(&parent_handle) {
-            Some(c) => c,
-            None => continue,
-        };
-
-        let parent_path = parent_cache
-            .get(&parent_handle)
-            .cloned()
-            .unwrap_or_else(|| mount_storage.clone());
-
-        let mut batch: Vec<ImageRecord> = Vec::with_capacity(child_objects.len());
-        for obj in child_objects {
-            let mtime = obj.modified.as_ref()
-                .map(datetime_to_ms)
-                .unwrap_or(0);
-            let mut virtual_path = parent_path.clone();
-            virtual_path.push(&obj.filename);
-            batch.push(ImageRecord {
-                handle: obj.handle.0,
-                storage_id: obj.storage_id.0,
-                parent_handle,
-                filename: obj.filename.clone(),
-                size: obj.size,
-                mtime,
-                virtual_path,
-            });
-        }
-
-        batch.sort_by(|a, b| b.mtime.cmp(&a.mtime).then(a.handle.cmp(&b.handle)));
-
-        if cancelled.load(Ordering::Relaxed) { break; }
-
-        cumulative += batch.len();
-        on_batch(&batch, cumulative);
-        all_records.extend(batch);
-    }
-
-    all_records.sort_by(|a, b| b.mtime.cmp(&a.mtime).then(a.handle.cmp(&b.handle)));
-    all_records
 }
 
-/// A `WorkItem` represents a single directory to be explored by the PITS
-/// traversal loop. Every discovered directory is converted into one WorkItem
-/// and submitted to the work scheduler (a `VecDeque`), decoupling traversal
-/// management from execution and eliminating recursive calls entirely.
-struct WorkItem {
-    handle: ObjectHandle,
-    depth: u32,
-    name: String,
-    path: PathBuf,
-    /// When `true`, only child folders named "media" are enqueued.
-    /// Applied to the top-level "android/" directory so that only
-    /// `android/media/…` is traversed and `android/data/`, `android/obb/`,
-    /// etc. are excluded without inspecting their contents.
-    restrict_children_to_media: bool,
+async fn enumerate_directory(
+    provider: &dyn DirectoryProvider,
+    uri: String,
+    cancellable: gio::Cancellable,
+) -> Result<Vec<GvfsEntry>, String> {
+    provider.enumerate(uri, cancellable).await
 }
-
-/// Parallel Incremental Traversal Strategy (PITS)
-///
-/// Replaces recursive MTP scanning with an explicit BFS work queue.
-/// Every discovered directory becomes an independent `WorkItem` submitted
-/// to a `VecDeque` scheduler. No recursive calls are made at any depth.
-///
-/// Discovered image files are forwarded to `on_folder_batch` and
-/// `on_progress` immediately as each directory is resolved, allowing the
-/// UI and indexing pipeline to process results before the full traversal
-/// completes (incremental processing).
-///
-/// Traversal order: Breadth-First Search — shallower folders are dequeued
-/// first (`pop_front`), so top-level albums appear in the UI sooner.
-async fn pits_traverse(
-    device: &mtp_rs::MtpDevice,
-    storage: &mtp_rs::Storage,
+async fn pits_index_storage(
+    provider: Arc<dyn DirectoryProvider>,
+    storage: &StorageRoot,
     mount_path: &Path,
-    _storage_name: &str,
-    cancelled: &AtomicBool,
-    on_progress: Option<&(dyn Fn(usize) + Sync)>,
-    on_folder_batch: Option<&(dyn Fn(&[ImageRecord]) + Sync)>,
-) -> Option<Vec<ObjectInfo>> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-    use tokio::sync::Notify;
+    cancellable: gio::Cancellable,
+    cancelled: Arc<AtomicBool>,
+    progress_offset: usize,
+    on_progress: &(dyn Fn(usize) + Sync),
+    on_batch: &(dyn Fn(&[ImageRecord], usize) + Sync),
+) -> Result<Vec<ImageRecord>, String> {
+    let root_entries = enumerate_directory(provider.as_ref(), storage.uri.clone(), cancellable.clone()).await?;
+    if cancelled.load(Ordering::Relaxed) || cancellable.is_cancelled() {
+        return Ok(Vec::new());
+    }
 
-    let session = device.session();
-    let storage_id = storage.id();
+    let mut records = Vec::new();
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+    let mut seen_images = HashSet::new();
 
-    // ── Seed phase ────────────────────────────────────────────────────────
-    lin_log!(crate::lin_logger::LEVEL_DEBUG, "mtp_bridge",
-        "PITS seed: GetObjectHandles(storage={}, parent=ALL)...", storage_id.0);
-
-    let _seed_permit = mtp_io_sem().acquire().await.ok();
-    let root_objects: Vec<ObjectInfo> = match session
-        .get_object_handles(storage_id, None, Some(mtp_rs::ObjectHandle::ALL))
-        .await
-    {
-        Ok(handles) if !handles.is_empty() => {
-            lin_log!(crate::lin_logger::LEVEL_DEBUG, "mtp_bridge",
-                "  Seed: {} root handles, fetching info...", handles.len());
-            let mut objects = Vec::with_capacity(handles.len());
-            for handle in handles {
-                if cancelled.load(Ordering::Relaxed) { break; }
-                match session.get_object_info_full(handle).await {
-                    Ok(mut info) => { info.handle = handle; objects.push(info); }
-                    Err(e) => lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge",
-                        "  GetObjectInfo({}) failed: {}", handle.0, e),
-                }
+    for entry in &root_entries {
+        if entry.is_dir {
+            if !is_skipped_folder(&entry.name) && visited.insert(entry.uri.clone()) {
+                queue.push_back(WorkItem {
+                    uri: entry.uri.clone(),
+                    depth: 1,
+                    name: entry.name.clone(),
+                    path: mount_path.join(&storage.name).join(&entry.name),
+                    restrict_children_to_media: entry.name.eq_ignore_ascii_case("android"),
+                });
             }
-            lin_log!(crate::lin_logger::LEVEL_DEBUG, "mtp_bridge",
-                "  Seed collected {} root objects", objects.len());
-            objects
-        }
-        Ok(_) => {
-            lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge", "  Seed: 0 root handles");
-            Vec::new()
-        }
-        Err(e) => {
-            lin_log!(crate::lin_logger::LEVEL_ERROR, "mtp_bridge", "  Seed failed: {}", e);
-            Vec::new()
-        }
-    };
-    drop(_seed_permit);
-
-    if root_objects.is_empty() {
-        lin_log!(crate::lin_logger::LEVEL_ERROR, "mtp_bridge", "PITS: no objects at storage root");
-        return None;
-    }
-
-    let seed_image_count = root_objects.iter()
-        .filter(|o| is_supported_image_object(o))
-        .count();
-
-    // ── PITS Parallel BFS traversal ───────────────────────────────────────
-    let all_objects = Arc::new(Mutex::new(root_objects.clone()));
-    let visited: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(
-        root_objects.iter().map(|o| o.handle.0).collect()
-    ));
-
-    let mut initial_queue = VecDeque::new();
-    for obj in &root_objects {
-        if obj.is_folder() && !is_skipped_folder(&obj.filename) {
-            let restrict = obj.filename.eq_ignore_ascii_case("android");
-            initial_queue.push_back(WorkItem {
-                handle: obj.handle,
-                depth: 1,
-                name: obj.filename.clone(),
-                path: mount_path.join(&obj.filename),
-                restrict_children_to_media: restrict,
-            });
+        } else if is_supported_image(entry) && seen_images.insert(entry.uri.clone()) {
+            records.push(record_for_entry(
+                entry,
+                mount_path.join(&storage.name).join(&entry.name),
+            ));
         }
     }
 
-    const MAX_DEPTH: u32 = 10;
-    lin_log!(crate::lin_logger::LEVEL_DEBUG, "mtp_bridge",
-        "PITS: {} initial work items (BFS, max_depth={})", initial_queue.len(), MAX_DEPTH);
+    let mut cumulative = progress_offset + records.len();
+    if !records.is_empty() {
+        on_batch(&records, cumulative);
+        on_progress(cumulative);
+    }
 
-    let queue = Arc::new(Mutex::new(initial_queue));
+    let queue = Arc::new(Mutex::new(queue));
     let notify = Arc::new(Notify::new());
     let active_workers = Arc::new(AtomicUsize::new(0));
-    let cumulative_supported = Arc::new(AtomicUsize::new(seed_image_count));
+    let visited = Arc::new(Mutex::new(visited));
+    let seen_images = Arc::new(Mutex::new(seen_images));
+    let found_records = Arc::new(Mutex::new(Vec::<ImageRecord>::new()));
+    let mut workers = Vec::with_capacity(PITS_WORKERS);
 
-    // Cap the worker pool to 2 to ensure at least 2 permits remain available
-    // for FUSE read operations, preventing the "slow read" timeout.
-    let num_workers = 2;
-    let mut workers = Vec::new();
-
-    for worker_id in 0..num_workers {
+    for worker_id in 0..PITS_WORKERS {
         let queue = Arc::clone(&queue);
-        let all_objects = Arc::clone(&all_objects);
-        let visited = Arc::clone(&visited);
         let notify = Arc::clone(&notify);
         let active_workers = Arc::clone(&active_workers);
-        let cumulative_supported = Arc::clone(&cumulative_supported);
-
-        // Copy references for the async block
-        let session = session;
-        let storage_id = storage_id;
-        let mount_path = mount_path;
-        let cancelled = cancelled;
-        let on_progress = on_progress;
-        let on_folder_batch = on_folder_batch;
+        let visited = Arc::clone(&visited);
+        let seen_images = Arc::clone(&seen_images);
+        let found_records = Arc::clone(&found_records);
+        let cancellable = cancellable.clone();
+        let cancelled = Arc::clone(&cancelled);
+        let provider = Arc::clone(&provider);
+        let storage_name = storage.name.clone();
+        let mount_path = mount_path.to_path_buf();
 
         workers.push(async move {
             loop {
-                if cancelled.load(Ordering::Relaxed) { break; }
+                if cancelled.load(Ordering::Relaxed) || cancellable.is_cancelled() {
+                    break;
+                }
 
                 let notified = notify.notified();
                 let item = {
-                    let mut q = queue.lock().unwrap();
-                    if let Some(i) = q.pop_front() {
-                        Some(i)
+                    let mut pending = queue.lock().unwrap();
+                    if let Some(item) = pending.pop_front() {
+                        active_workers.fetch_add(1, Ordering::Relaxed);
+                        Some(item)
+                    } else if active_workers.load(Ordering::Relaxed) == 0 {
+                        break;
                     } else {
-                        if active_workers.load(Ordering::Relaxed) == 0 {
-                            break;
-                        }
                         None
                     }
                 };
 
-                if let Some(item) = item {
-                    active_workers.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = item else {
+                    notified.await;
+                    continue;
+                };
 
-                    if item.depth <= MAX_DEPTH {
-                        lin_log!(crate::lin_logger::LEVEL_TRACE, "mtp_bridge",
-                            "  PITS worker {} processing: '{}' depth={} handle={}", worker_id, item.name, item.depth, item.handle.0);
-
-                        // Acquire semaphore permit BEFORE MTP calls to prevent FUSE starvation
-                        let _permit = mtp_io_sem().acquire().await.ok();
-
-                        if let Some(handles) = pits_retry_get_handles(session, storage_id, item.handle).await {
-                            if !handles.is_empty() {
-                                let mut children: Vec<ObjectInfo> = Vec::new();
-                                let mut has_nomedia = false;
-                                
-                                for h in &handles {
-                                    if cancelled.load(Ordering::Relaxed) { break; }
-                                    let is_new = { visited.lock().unwrap().insert(h.0) };
-                                    if !is_new { continue; }
-                                    
-                                    if let Ok(mut info) = session.get_object_info_full(*h).await {
-                                        info.handle = *h;
-                                        if info.filename == ".nomedia" { has_nomedia = true; }
-                                        children.push(info);
+                if item.depth <= MAX_DEPTH {
+                    let children = enumerate_directory(provider.as_ref(), item.uri.clone(), cancellable.clone()).await;
+                    match children {
+                        Ok(children) => {
+                            let has_nomedia = children.iter().any(|entry| entry.name == ".nomedia");
+                            if !has_nomedia {
+                                let mut folder_batch = Vec::new();
+                                for child in &children {
+                                    if cancelled.load(Ordering::Relaxed)
+                                        || cancellable.is_cancelled()
+                                    {
+                                        break;
+                                    }
+                                    if is_supported_image(child) {
+                                        let is_new = seen_images.lock().unwrap().insert(child.uri.clone());
+                                        if is_new {
+                                            folder_batch.push(record_for_entry(
+                                                child,
+                                                item.path.join(&child.name),
+                                            ));
+                                        }
                                     }
                                 }
 
-                                if !has_nomedia {
-                                    let folder_image_count = children.iter()
-                                        .filter(|info| is_supported_image_object(info))
-                                        .count();
-
-                                    if folder_image_count > 0 {
-                                        lin_log!(crate::lin_logger::LEVEL_DEBUG, "mtp_bridge",
-                                            "  '{}' → {} images (worker {})", item.name, folder_image_count, worker_id);
-
-                                        if let Some(cb) = on_folder_batch {
-                                            if !cancelled.load(Ordering::Relaxed) {
-                                                let mut batch: Vec<ImageRecord> = Vec::with_capacity(folder_image_count);
-                                                for obj in children.iter().filter(|info| is_supported_image_object(info)) {
-                                                    let mtime = obj.modified.as_ref().map(datetime_to_ms).unwrap_or(0);
-                                                    let mut virtual_path = item.path.clone();
-                                                    virtual_path.push(&obj.filename);
-                                                    batch.push(ImageRecord {
-                                                        handle: obj.handle.0,
-                                                        storage_id: obj.storage_id.0,
-                                                        parent_handle: item.handle.0,
-                                                        filename: obj.filename.clone(),
-                                                        size: obj.size,
-                                                        mtime,
-                                                        virtual_path,
-                                                    });
-                                                }
-                                                if !batch.is_empty() {
-                                                    cb(&batch);
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    let prev = cumulative_supported.fetch_add(folder_image_count, Ordering::Relaxed);
-                                    if let Some(p) = on_progress {
-                                        p(prev + folder_image_count);
-                                    }
-
-                                    let mut q = queue.lock().unwrap();
-                                    for child in &children {
-                                        let is_folder = child.is_folder();
-                                        if is_folder && item.depth < MAX_DEPTH {
-                                            let should_enqueue = if item.restrict_children_to_media {
-                                                child.filename.eq_ignore_ascii_case("media")
-                                            } else {
-                                                !is_skipped_folder(&child.filename)
-                                            };
-                                            if should_enqueue {
-                                                q.push_back(WorkItem {
-                                                    handle: child.handle,
-                                                    depth: item.depth + 1,
-                                                    name: child.filename.clone(),
-                                                    path: item.path.join(&child.filename),
-                                                    restrict_children_to_media: false,
-                                                });
-                                            }
-                                        }
-                                    }
-                                    drop(q);
-
-                                    all_objects.lock().unwrap().extend(children);
+                                if !folder_batch.is_empty() {
+                                    let count = {
+                                        let mut all = found_records.lock().unwrap();
+                                        all.extend(folder_batch.iter().cloned());
+                                        progress_offset + all.len() + records.len()
+                                    };
+                                    on_batch(&folder_batch, count);
+                                    on_progress(count);
                                 }
+
+                                let mut pending = queue.lock().unwrap();
+                                for child in &children {
+                                    if !child.is_dir || child.name == ".nomedia" {
+                                        continue;
+                                    }
+                                    if should_enqueue_folder(item.restrict_children_to_media, &child.name)
+                                        && item.depth < MAX_DEPTH
+                                    {
+                                        let is_new = visited.lock().unwrap().insert(child.uri.clone());
+                                        if is_new {
+                                            pending.push_back(WorkItem {
+                                                uri: child.uri.clone(),
+                                                depth: item.depth + 1,
+                                                name: child.name.clone(),
+                                                path: item.path.join(&child.name),
+                                                restrict_children_to_media: false,
+                                            });
+                                        }
+                                    }
+                                }
+                                drop(pending);
+                            }
+                        }
+                        Err(error) => {
+                            if !cancelled.load(Ordering::Relaxed) && !cancellable.is_cancelled() {
+                                lin_log!(
+                                    crate::lin_logger::LEVEL_WARN,
+                                    "mtp_bridge",
+                                    "PITS worker {} skipped '{}': {}",
+                                    worker_id,
+                                    item.name,
+                                    error
+                                );
                             }
                         }
                     }
-
-                    active_workers.fetch_sub(1, Ordering::Relaxed);
-                    notify.notify_waiters();
-                } else {
-                    notified.await;
                 }
+
+                active_workers.fetch_sub(1, Ordering::Relaxed);
+                notify.notify_one();
             }
         });
     }
 
     futures::future::join_all(workers).await;
+    records.extend(found_records.lock().unwrap().iter().cloned());
+    records.sort_by(|left, right| {
+        right.mtime.cmp(&left.mtime).then(left.uri.cmp(&right.uri))
+    });
+    records.dedup_by(|left, right| left.uri == right.uri);
 
-    let all_objects_final = match Arc::try_unwrap(all_objects) {
-        Ok(mutex) => mutex.into_inner().unwrap(),
-        Err(arc) => arc.lock().unwrap().clone(),
-    };
-    
-    let child_count = all_objects_final.len().saturating_sub(root_objects.len());
-    let final_supported = cumulative_supported.load(Ordering::Relaxed);
-    
-    lin_log!(crate::lin_logger::LEVEL_DEBUG, "mtp_bridge",
-        "PITS done: {} child objects ({} total, {} supported images)",
-        child_count, all_objects_final.len(), final_supported);
-
-    if all_objects_final.is_empty() {
-        lin_log!(crate::lin_logger::LEVEL_ERROR, "mtp_bridge",
-            "PITS: traversal yielded no objects");
-        None
-    } else {
-        Some(all_objects_final)
-    }
+    lin_log!(
+        crate::lin_logger::LEVEL_DEBUG,
+        "mtp_bridge",
+        "PITS storage '{}' completed: {} images, {} visited directories",
+        storage.name,
+        records.len(),
+        visited.lock().unwrap().len()
+    );
+    Ok(records)
 }
 
-/// Attempts to list the children of `folder` with up to 3 retries.
-/// Backoff grows linearly (10 ms, 20 ms, 30 ms) to give the device
-/// time to recover from transient I/O errors.
-async fn pits_retry_get_handles(
-    session: &mtp_rs::ptp::PtpSession,
-    storage_id: StorageId,
-    folder: ObjectHandle,
-) -> Option<Vec<ObjectHandle>> {
-    for attempt in 0..3u64 {
-        tokio::time::sleep(Duration::from_millis(10 * (attempt + 1))).await;
-        match session.get_object_handles(storage_id, None, Some(folder)).await {
-            Ok(handles) => return Some(handles),
-            Err(_) if attempt < 2 => {
-                lin_log!(crate::lin_logger::LEVEL_DEBUG, "mtp_bridge",
-                    "  pits_retry_get_handles attempt {} failed, retrying...", attempt + 1);
+fn indexing_thread(
+    storages: Vec<StorageRoot>,
+    mount_path: PathBuf,
+    serial: String,
+    device_name: String,
+    fuse_tx: mpsc::SyncSender<Vec<ImageRecord>>,
+    cancelled: Arc<AtomicBool>,
+    cancellable: gio::Cancellable,
+    vm: Option<Arc<JavaVM>>,
+) {
+    mtp_runtime().block_on(async {
+        let start = Instant::now();
+        let mut all_records = Vec::new();
+
+        let on_progress = |count: usize| {
+            if let Some(ref vm) = vm {
+                let _ = with_jni_env(vm, |env| {
+                    notify_indexing_progress(env, &serial, count);
+                    Ok(())
+                });
             }
-            Err(e) => {
-                lin_log!(crate::lin_logger::LEVEL_ERROR, "mtp_bridge",
-                    "  pits_retry_get_handles exhausted: {}", e);
-                return None;
+        };
+
+        let on_batch = |batch: &[ImageRecord], cumulative: usize| {
+            if cancelled.load(Ordering::Relaxed) || cancellable.is_cancelled() {
+                return;
+            }
+            let _ = fuse_tx.send(batch.to_vec());
+            if let Some(ref vm) = vm {
+                let batch_tsv = encode_image_records(batch);
+                let _ = with_jni_env(vm, |env| {
+                    notify_indexing_batch(env, &serial, cumulative, &batch_tsv);
+                    Ok(())
+                });
+            }
+        };
+
+        for storage in &storages {
+            if cancelled.load(Ordering::Relaxed) || cancellable.is_cancelled() {
+                break;
+            }
+            let offset = all_records.len();
+            match pits_index_storage(
+                Arc::new(GvfsProvider),
+                storage,
+                &mount_path,
+                cancellable.clone(),
+                Arc::clone(&cancelled),
+                offset,
+                &on_progress,
+                &on_batch,
+            ).await {
+                Ok(records) => all_records.extend(records),
+                Err(error) => {
+                    lin_log!(
+                        crate::lin_logger::LEVEL_ERROR,
+                        "mtp_bridge",
+                        "PITS failed for storage '{}': {}",
+                        storage.name,
+                        error
+                    );
+                    let mut mounts = MOUNTS.lock().unwrap();
+                    if let Some(entry) = mounts.get_mut(&serial) {
+                        entry.index_state = IndexState::Failed;
+                    }
+                    drop(mounts);
+                    if let Some(ref vm) = vm {
+                        let _ = with_jni_env(vm, |env| {
+                            notify_indexing_failed(env, &serial, &error);
+                            Ok(())
+                        });
+                    }
+                    return;
+                }
             }
         }
-    }
-    None
+
+        if cancelled.load(Ordering::Relaxed) || cancellable.is_cancelled() {
+            lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge", "Indexing cancelled for {}", serial);
+            return;
+        }
+
+        all_records.sort_by(|left, right| {
+            right.mtime.cmp(&left.mtime).then(left.uri.cmp(&right.uri))
+        });
+        all_records.dedup_by(|left, right| left.uri == right.uri);
+
+        let final_tsv = encode_image_records(&all_records);
+        let elapsed = start.elapsed().as_millis();
+        let count = all_records.len();
+        let restricted = count == 0 && device_name.to_lowercase().contains("samsung");
+
+        lin_log!(
+            crate::lin_logger::LEVEL_INFO,
+            "mtp_bridge",
+            "Indexing complete for {}: {} images in {} (restricted={})",
+            serial,
+            count,
+            crate::lin_logger::format_duration(elapsed as u64),
+            restricted
+        );
+
+        let mut mounts = MOUNTS.lock().unwrap();
+        if let Some(entry) = mounts.get_mut(&serial) {
+            entry.image_index_tsv = final_tsv;
+            entry.image_count = count;
+            entry.index_state = IndexState::Ready;
+        }
+        drop(mounts);
+
+        if let Some(ref vm) = vm {
+            let _ = with_jni_env(vm, |env| {
+                notify_indexing_ready(env, &serial, count, elapsed.try_into().unwrap_or(0), restricted);
+                Ok(())
+            });
+        }
+    });
 }
 
 impl Filesystem for LazyGalleryFs {
@@ -1053,17 +725,14 @@ impl Filesystem for LazyGalleryFs {
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let name_str = match name.to_str() {
-            Some(s) => s.to_string(),
-            None => return reply.error(Errno::ENOENT),
+        let Some(name) = name.to_str() else {
+            return reply.error(Errno::ENOENT);
         };
-
-        let parent = parent.0;
         let inodes = self.inner.shared.inodes.lock().unwrap();
-        for (cname, cino) in inodes.children_of(parent) {
-            if cname == name_str {
-                if let Some(entry) = inodes.get(cino) {
-                    let attr = self.file_attr(&entry, cino);
+        for (child_name, child_ino) in inodes.children_of(parent.0) {
+            if child_name == name {
+                if let Some(entry) = inodes.get(child_ino) {
+                    let attr = self.file_attr(&entry, child_ino);
                     return reply.entry(&TTL, &attr, Generation(0));
                 }
             }
@@ -1090,39 +759,31 @@ impl Filesystem for LazyGalleryFs {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let ino_u64 = ino.0;
-
-        if offset == 0 {
-            if reply.add(INodeNo(ino_u64), 1, FileType::Directory, ".") {
-                reply.ok();
-                return;
-            }
+        let current = ino.0;
+        if offset == 0 && reply.add(INodeNo(current), 1, FileType::Directory, ".") {
+            reply.ok();
+            return;
         }
-        if offset <= 1 && ino_u64 != ROOT_INO {
-            let parent_ino = {
-                let inodes = self.inner.shared.inodes.lock().unwrap();
-                inodes.get(ino_u64).map(|e| e.parent_ino).unwrap_or(ROOT_INO)
-            };
-            if reply.add(INodeNo(parent_ino), 2, FileType::Directory, "..") {
+        if offset <= 1 && current != ROOT_INO {
+            let parent = self.inner.shared.inodes.lock().unwrap()
+                .get(current).map(|entry| entry.parent_ino).unwrap_or(ROOT_INO);
+            if reply.add(INodeNo(parent), 2, FileType::Directory, "..") {
                 reply.ok();
                 return;
             }
         }
 
         let inodes = self.inner.shared.inodes.lock().unwrap();
-        let children = inodes.children_of(ino_u64);
-        let mut idx = 3u64;
-        for (cname, cino) in &children {
-            if idx <= offset {
-                idx += 1;
+        for (index, (name, child_ino)) in inodes.children_of(current).iter().enumerate() {
+            let next_offset = index as u64 + 3;
+            if next_offset <= offset {
                 continue;
             }
-            if let Some(entry) = inodes.get(*cino) {
+            if let Some(entry) = inodes.get(*child_ino) {
                 let kind = if entry.is_dir { FileType::Directory } else { FileType::RegularFile };
-                if reply.add(INodeNo(*cino), idx, kind, cname) {
+                if reply.add(INodeNo(*child_ino), next_offset, kind, name) {
                     break;
                 }
-                idx += 1;
             }
         }
         reply.ok()
@@ -1131,7 +792,7 @@ impl Filesystem for LazyGalleryFs {
     fn open(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         let inodes = self.inner.shared.inodes.lock().unwrap();
         match inodes.get(ino.0) {
-            Some(entry) if !entry.is_dir => {
+            Some(entry) if !entry.is_dir && entry.uri.is_some() => {
                 reply.opened(FileHandle(ino.0), FopenFlags::empty())
             }
             _ => reply.error(Errno::EISDIR),
@@ -1149,63 +810,44 @@ impl Filesystem for LazyGalleryFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let entry = {
-            let inodes = self.inner.shared.inodes.lock().unwrap();
-            inodes.get(ino.0)
-        };
-
+        let entry = self.inner.shared.inodes.lock().unwrap().get(ino.0);
         let Some(entry) = entry else {
             return reply.error(Errno::ENOENT);
         };
-
         if entry.is_dir {
             return reply.error(Errno::EISDIR);
         }
-
-        let Some(handle) = entry.object_handle else {
+        let Some(uri) = entry.uri else {
             return reply.error(Errno::EIO);
         };
-
         if offset >= entry.size {
             return reply.data(&[]);
         }
 
-        let end = (offset + size as u64).min(entry.size);
-        let actual_size = (end - offset) as u32;
-        let device = self.inner.device.clone();
-        let storage_id = entry.storage_id;
-
+        let length = (entry.size - offset).min(u64::from(size)) as usize;
+        let cancellable = self.inner.cancellable.clone();
         mtp_runtime().spawn(async move {
-            let _permit = match tokio::time::timeout(
+            let permit = match tokio::time::timeout(
                 Duration::from_secs(30),
                 mtp_io_sem().acquire(),
-            )
-            .await
-            {
+            ).await {
                 Ok(Ok(permit)) => permit,
-                Ok(Err(_)) => return reply.error(Errno::EIO),
-                Err(_) => return reply.error(Errno::ETIMEDOUT),
+                _ => return reply.error(Errno::ETIMEDOUT),
             };
-
-            let start = Instant::now();
-
-            let result = tokio::time::timeout(Duration::from_secs(30), async {
-                let storage = device.storage(storage_id).await.ok()?;
-                storage
-                    .download_partial_64(handle, offset, actual_size)
-                    .await
-                    .ok()
-            })
-            .await;
+            let started = Instant::now();
+            let result = tokio::task::spawn_blocking(move || {
+                gvfs_mtp::read_range(&uri, offset, length, &cancellable)
+            }).await;
+            drop(permit);
 
             match result {
-                Ok(Some(data)) => {
-                    let elapsed = start.elapsed();
+                Ok(Ok(data)) => {
+                    let elapsed = started.elapsed();
                     if elapsed > Duration::from_secs(5) {
                         lin_log!(
                             crate::lin_logger::LEVEL_WARN,
                             "mtp_bridge",
-                            "slow read: {}",
+                            "slow GVFS read: {}",
                             crate::lin_logger::format_duration(elapsed.as_millis() as u64)
                         );
                     }
@@ -1230,26 +872,6 @@ impl Filesystem for LazyGalleryFs {
     }
 }
 
-pub struct MountEntry {
-    pub _session: Option<fuser::BackgroundSession>,
-    pub mount_path: PathBuf,
-    pub device_name: String,
-    pub image_index_tsv: String,
-    pub image_count: usize,
-    pub index_state: IndexState,
-}
-
-pub static JAVA_VM: std::sync::LazyLock<Mutex<Option<Arc<jni::JavaVM>>>> =
-    std::sync::LazyLock::new(|| Mutex::new(None));
-
-pub static MOUNTS: std::sync::LazyLock<Mutex<HashMap<String, MountEntry>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-
-static CANCEL_FLAGS: std::sync::LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-
-static TRACING_INIT: Once = Once::new();
-
 #[no_mangle]
 pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridge_nativeInit(
     env: JNIEnv,
@@ -1263,7 +885,6 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
             )
             .init();
     });
-
     if let Ok(vm) = env.get_java_vm() {
         let mut stored = JAVA_VM.lock().unwrap();
         if stored.is_none() {
@@ -1293,32 +914,23 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_LinLogger_nativeSe
 
 #[no_mangle]
 pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridge_nativeListDevices(
-    env: JNIEnv,
+    mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    let json = mtp_runtime().block_on(async {
-        let devices = match MtpDevice::list_devices() {
-            Ok(d) => d,
-            Err(_) => return String::from("[]"),
-        };
-        let parts: Vec<String> = devices
-            .iter()
-            .map(|d| {
-                format!(
-                    r#"{{"serial":"{}","manufacturer":"{}","model":"{}","vid":{},"pid":{},"location_id":{}}}"#,
-                    d.serial_number.as_deref().unwrap_or(""),
-                    d.manufacturer.as_deref().unwrap_or(""),
-                    d.product.as_deref().unwrap_or(""),
-                    d.vendor_id,
-                    d.product_id,
-                    d.location_id,
-                )
+    let json = match MtpDevice::list_devices() {
+        Ok(devices) => serde_json::Value::Array(devices.iter().map(|device| {
+            serde_json::json!({
+                "serial": device.serial_number.as_deref().unwrap_or(""),
+                "manufacturer": device.manufacturer.as_deref().unwrap_or(""),
+                "model": device.product.as_deref().unwrap_or(""),
+                "vid": device.vendor_id,
+                "pid": device.product_id,
+                "location_id": device.location_id,
             })
-            .collect();
-        format!("[{}]", parts.join(","))
-    });
-
-    env.new_string(&json).unwrap_or_default().into_raw()
+        }).collect()).to_string(),
+        Err(_) => "[]".to_string(),
+    };
+    env.new_string(json).unwrap_or_default().into_raw()
 }
 
 #[no_mangle]
@@ -1328,18 +940,13 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
     serial_jstr: JString,
 ) -> jstring {
     let serial: String = match env.get_string(&serial_jstr) {
-        Ok(s) => s.into(),
+        Ok(value) => value.into(),
         Err(_) => return env.new_string("").unwrap_or_default().into_raw(),
     };
-
-    let index = {
-        let mounts = MOUNTS.lock().unwrap();
-        mounts
-            .get(&serial)
-            .map(|entry| entry.image_index_tsv.clone())
-            .unwrap_or_default()
-    };
-
+    let index = MOUNTS.lock().unwrap()
+        .get(&serial)
+        .map(|entry| entry.image_index_tsv.clone())
+        .unwrap_or_default();
     env.new_string(index).unwrap_or_default().into_raw()
 }
 
@@ -1350,25 +957,17 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
     serial_jstr: JString,
 ) -> jstring {
     let serial: String = match env.get_string(&serial_jstr) {
-        Ok(s) => s.into(),
+        Ok(value) => value.into(),
         Err(_) => return env.new_string("").unwrap_or_default().into_raw(),
     };
-
-    let json = {
-        let mounts = MOUNTS.lock().unwrap();
-        match mounts.get(&serial) {
-            Some(e) => {
-                serde_json::json!({
-                    "indexed_images": e.image_count,
-                    "index_state": e.index_state.as_str(),
-                })
-                .to_string()
-            }
-            None => String::new(),
-        }
+    let json = match MOUNTS.lock().unwrap().get(&serial) {
+        Some(entry) => serde_json::json!({
+            "indexed_images": entry.image_count,
+            "index_state": entry.index_state.as_str(),
+        }).to_string(),
+        None => String::new(),
     };
-
-    env.new_string(&json).unwrap_or_default().into_raw()
+    env.new_string(json).unwrap_or_default().into_raw()
 }
 
 #[no_mangle]
@@ -1378,23 +977,18 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
     serial_jstr: JString,
 ) -> jstring {
     let serial: String = match env.get_string(&serial_jstr) {
-        Ok(s) => s.into(),
-        Err(_) => return env.new_string("{}").unwrap().into_raw(),
+        Ok(value) => value.into(),
+        Err(_) => return env.new_string("{}").unwrap_or_default().into_raw(),
     };
-
-    let json = {
-        let mounts = MOUNTS.lock().unwrap();
-        match mounts.get(&serial) {
-            Some(entry) => serde_json::json!({
-                "device_name": entry.device_name,
-                "state": entry.index_state.as_str(),
-                "image_count": entry.image_count,
-            }).to_string(),
-            None => "{}".to_string(),
-        }
+    let json = match MOUNTS.lock().unwrap().get(&serial) {
+        Some(entry) => serde_json::json!({
+            "device_name": entry.device_name,
+            "state": entry.index_state.as_str(),
+            "image_count": entry.image_count,
+        }).to_string(),
+        None => "{}".to_string(),
     };
-
-    env.new_string(&json).unwrap().into_raw()
+    env.new_string(json).unwrap_or_default().into_raw()
 }
 
 #[no_mangle]
@@ -1404,93 +998,29 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
     serial_jstr: JString,
 ) -> jint {
     let serial: String = match env.get_string(&serial_jstr) {
-        Ok(s) => s.into(),
+        Ok(value) => value.into(),
         Err(_) => return MTP_ERR_GENERIC,
     };
 
     mtp_runtime().block_on(async {
-        let device = {
-            let mut last_err;
-            let mut attempt = 0u32;
-            let device = loop {
-                attempt += 1;
-                let result = if attempt == 1 {
-                    MtpDevice::builder()
-                        .timeout(Duration::from_secs(15))
-                        .open_by_serial(&serial)
-                        .await
-                } else {
-                    #[cfg(target_os = "linux")]
-                    {
-                        if let Ok(devices) = nusb::list_devices().await {
-                            for info in devices {
-                                if info.serial_number().map(|s| s == serial.as_str()).unwrap_or(false) {
-                                    if let Ok(d) = info.open().await {
-                                        for iface in 0u8..16u8 {
-                                            if d.detach_kernel_driver(iface).is_ok() {
-                                                lin_log!(crate::lin_logger::LEVEL_DEBUG, "mtp_bridge", "Probe: detached kernel driver from interface {}", iface);
-                                            }
-                                        }
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                    }
-                    MtpDevice::builder()
-                        .timeout(Duration::from_secs(15))
-                        .open_by_serial(&serial)
-                        .await
-                };
-                match result {
-                    Ok(d) => break d,
-                    Err(e) => {
-                        last_err = e.to_string();
-                        lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge",
-                            "Probe: open device ({}) attempt {}/3: {}", serial, attempt, last_err);
-                        if attempt >= 3 {
-                            return MTP_ERR_PERMISSION;
-                        }
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
-                }
-            };
-            lin_log!(crate::lin_logger::LEVEL_INFO, "mtp_bridge", "Probe: device opened for {}", serial);
-            device
+        let provider = match GvfsMtpDevice::discover(&serial).await {
+            Ok(provider) => provider,
+            Err(error) => {
+                lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge",
+                    "No shared GVFS mount for {}: {}", serial, error);
+                return MTP_ERR_PROVIDER_UNAVAILABLE;
+            }
         };
 
-        let di = device.device_info();
-        let supports_object_proplist = di.operations_supported.contains(&OperationCode::GetObjectPropList);
-        let is_android = di.vendor_extension_desc.to_lowercase().contains("android.com")
-            || supports_object_proplist;
-
-        let mut last_attempt = 0u32;
-        let max_attempts = 5;
-        loop {
-            last_attempt += 1;
-            match device.storages().await {
-                Ok(s) if !s.is_empty() => {
-                    lin_log!(crate::lin_logger::LEVEL_INFO, "mtp_bridge",
-                        "Probe: {} storage(s) found for {}", s.len(), serial);
-                    return MTP_OK;
-                }
-                Ok(_) => {
-                    lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge",
-                        "Probe: storages attempt {}/{} returned 0", last_attempt, max_attempts);
-                    if last_attempt >= max_attempts {
-                        return if is_android { MTP_ERR_ANDROID_NO_STORAGE } else { MTP_ERR_NO_STORAGE };
-                    }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
-                Err(e) => {
-                    lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge",
-                        "Probe: storages attempt {}/{} failed: {}", last_attempt, max_attempts, e);
-                    if last_attempt >= max_attempts {
-                        return MTP_ERR_PERMISSION;
-                    }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
+        let cancellable = gio::Cancellable::new();
+        match enumerate_directory(provider.root_uri, cancellable).await {
+            Ok(entries) if entries.iter().any(|entry| entry.is_dir) => MTP_OK,
+            Ok(_) => MTP_ERR_NO_STORAGE,
+            Err(error) if error.to_lowercase().contains("permission") => MTP_ERR_PERMISSION,
+            Err(error) => {
+                lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge",
+                    "GVFS probe failed for {}: {}", serial, error);
+                MTP_ERR_GENERIC
             }
         }
     })
@@ -1504,152 +1034,64 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
     mount_path_jstr: JString,
 ) -> jint {
     let serial: String = match env.get_string(&serial_jstr) {
-        Ok(s) => s.into(),
+        Ok(value) => value.into(),
         Err(_) => return MTP_ERR_GENERIC,
     };
     let mount_path_str: String = match env.get_string(&mount_path_jstr) {
-        Ok(s) => s.into(),
+        Ok(value) => value.into(),
         Err(_) => return MTP_ERR_GENERIC,
     };
-
     let mount_path = PathBuf::from(&mount_path_str);
 
     mtp_runtime().block_on(async {
-        let device = {
-            let mut last_err;
-            let mut attempt = 0u32;
-            let device = loop {
-                attempt += 1;
-
-                let result = if attempt == 1 {
-                    MtpDevice::builder()
-                        .timeout(Duration::from_secs(15))
-                        .open_by_serial(&serial)
-                        .await
-                } else {
-                    #[cfg(target_os = "linux")]
-                    {
-                        if let Ok(devices) = nusb::list_devices().await {
-                            for info in devices {
-                                if info.serial_number().map(|s| s == serial.as_str()).unwrap_or(false) {
-                                    if let Ok(device) = info.open().await {
-                                        for iface in 0u8..16u8 {
-                                                if device.detach_kernel_driver(iface).is_ok() {
-                                                lin_log!(crate::lin_logger::LEVEL_DEBUG, "mtp_bridge", "Detached kernel driver from interface {}", iface);
-                                            }
-                                        }
-                                        lin_log!(crate::lin_logger::LEVEL_INFO, "mtp_bridge", "Kernel drivers detached for {}", serial);
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                    }
-
-                    MtpDevice::builder()
-                        .timeout(Duration::from_secs(15))
-                        .open_by_serial(&serial)
-                        .await
-                };
-
-                match result {
-                    Ok(d) => break d,
-                    Err(e) => {
-                        last_err = e.to_string();
-                        lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge", "open device ({}) attempt {}/3: {}", serial, attempt, last_err);
-                        if attempt >= 3 {
-                            return MTP_ERR_PERMISSION;
-                        }
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
-                }
-            };
-            lin_log!(crate::lin_logger::LEVEL_INFO, "mtp_bridge", "Device opened, session established");
-            device
-        };
-
-        let di = device.device_info();
-        let supports_object_proplist = di.operations_supported.contains(&OperationCode::GetObjectPropList);
-        let is_android = di.vendor_extension_desc.to_lowercase().contains("android.com")
-            || supports_object_proplist;
-        lin_log!(crate::lin_logger::LEVEL_INFO, "mtp_bridge",
-            "Device info: manufacturer={}, model={}, vendor_extension_desc={}, is_android={}, supports_GetObjectPropList={}",
-            di.manufacturer, di.model, di.vendor_extension_desc, is_android, supports_object_proplist,
-        );
-
-        let device_name = get_device_friendly_name(&device)
-            .await
-            .filter(|s| !s.is_empty() && !s.starts_with('.') && !is_likely_hash(s))
-            .or_else(|| {
-                let m = di.model.trim().to_string();
-                if !m.is_empty() { Some(m) } else { None }
-            })
-            .unwrap_or_else(|| {
-                let combined = format!("{} {}", di.manufacturer, di.model);
-                let t = combined.trim().to_string();
-                if !t.is_empty() { t } else { serial.clone() }
-            });
-
-        lin_log!(crate::lin_logger::LEVEL_INFO, "mtp_bridge", "Resolved device name: {}", device_name);
-
-        lin_log!(crate::lin_logger::LEVEL_DEBUG, "mtp_bridge", "Fetching storage IDs...");
-        let storages = {
-            let mut attempt = 0u32;
-            let max_attempts = 5;
-            loop {
-                attempt += 1;
-                match device.storages().await {
-                    Ok(s) if !s.is_empty() => {
-                        lin_log!(crate::lin_logger::LEVEL_DEBUG, "mtp_bridge", "Got {} storage(s) on attempt {}", s.len(), attempt);
-                        break s;
-                    }
-                    Ok(_) => {
-                        lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge", "storages() attempt {}/{} returned 0 storages", attempt, max_attempts);
-                        if attempt >= max_attempts {
-                            if is_android {
-                                return MTP_ERR_ANDROID_NO_STORAGE;
-                            }
-                            return MTP_ERR_NO_STORAGE;
-                        }
-                        lin_log!(crate::lin_logger::LEVEL_DEBUG, "mtp_bridge", "  retrying in 2s...");
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
-                    Err(e) => {
-                        lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge", "storages() attempt {}/{} failed: {}", attempt, max_attempts, e);
-                        if attempt >= max_attempts {
-                            return MTP_ERR_PERMISSION;
-                        }
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
-                }
+        let provider = match GvfsMtpDevice::discover(&serial).await {
+            Ok(provider) => provider,
+            Err(error) => {
+                lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge",
+                    "Cannot attach to GVFS session for {}: {}", serial, error);
+                return MTP_ERR_PROVIDER_UNAVAILABLE;
             }
         };
 
-        let storage_info: Vec<(StorageId, String)> = storages
-            .iter()
-            .map(|s| (s.id(), s.info().description.clone()))
+        let cancellable = gio::Cancellable::new();
+        let root_entries = match enumerate_directory(provider.root_uri.clone(), cancellable.clone()).await {
+            Ok(entries) => entries,
+            Err(error) => {
+                lin_log!(crate::lin_logger::LEVEL_ERROR, "mtp_bridge",
+                    "GVFS storage enumeration failed for {}: {}", serial, error);
+                return if error.to_lowercase().contains("permission") {
+                    MTP_ERR_PERMISSION
+                } else {
+                    MTP_ERR_NO_STORAGE
+                };
+            }
+        };
+        let storages: Vec<StorageRoot> = root_entries.iter()
+            .filter(|entry| entry.is_dir)
+            .map(|entry| StorageRoot {
+                name: entry.name.clone(),
+                uri: entry.uri.clone(),
+            })
             .collect();
+        if storages.is_empty() {
+            return MTP_ERR_NO_STORAGE;
+        }
 
-        lin_log!(crate::lin_logger::LEVEL_DEBUG, "mtp_bridge", "Storages: {:?}", storage_info);
+        let device_name = if provider.display_name.is_empty() {
+            serial.clone()
+        } else {
+            provider.display_name.clone()
+        };
 
-        let bg_storages = storages;
-        let storage_info_for_bg = storage_info.clone();
-
-        let device_for_indexing = device.clone();
-
-        lin_log!(crate::lin_logger::LEVEL_INFO, "mtp_bridge", "Mounting empty FUSE at {:?}...", mount_path);
         let fs = LazyGalleryFs::new_empty(
-            device,
             mount_path.clone(),
-            &storage_info,
+            &root_entries,
+            cancellable.clone(),
         );
         let shared = Arc::clone(&fs.inner.shared);
 
-        // Clean any stale kernel state at the mount path (leftover from a previous crash)
         let _ = std::process::Command::new("fusermount")
-            .arg("-uz")
-            .arg(&mount_path)
+            .args(["-uz", &mount_path_str])
             .output();
 
         let mut config = Config::default();
@@ -1657,18 +1099,19 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         config.n_threads = Some(4);
         config.clone_fd = false;
 
-        let bg = match fuser::Session::new(fs, &mount_path, &config)
-            .and_then(|s| s.spawn())
+        let background = match fuser::Session::new(fs, &mount_path, &config)
+            .and_then(|session| session.spawn())
         {
-            Ok(bg) => bg,
-            Err(e) => {
-                lin_log!(crate::lin_logger::LEVEL_ERROR, "mtp_bridge", "FUSE mount failed for {}: {}", serial, e);
+            Ok(session) => session,
+            Err(error) => {
+                lin_log!(crate::lin_logger::LEVEL_ERROR, "mtp_bridge",
+                    "FUSE read-through mount failed for {}: {}", serial, error);
                 return MTP_ERR_MOUNT;
             }
         };
 
         MOUNTS.lock().unwrap().insert(serial.clone(), MountEntry {
-            _session: Some(bg),
+            _session: Some(background),
             mount_path: mount_path.clone(),
             device_name: device_name.clone(),
             image_index_tsv: String::new(),
@@ -1676,149 +1119,43 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
             index_state: IndexState::Building,
         });
 
-        let (fuse_tx, fuse_rx) = mpsc::sync_channel::<Vec<ImageRecord>>(32);
-        let mp = mount_path.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let cc = Arc::clone(&cancelled);
-
         CANCEL_FLAGS.lock().unwrap().insert(serial.clone(), Arc::clone(&cancelled));
+        GIO_CANCELLABLES.lock().unwrap().insert(serial.clone(), cancellable.clone());
 
+        let (fuse_tx, fuse_rx) = mpsc::sync_channel::<Vec<ImageRecord>>(32);
+        let fuse_path = mount_path.clone();
+        let cancelled_for_fuse = Arc::clone(&cancelled);
         std::thread::spawn(move || {
-            for batch in fuse_rx.iter() {
-                if cc.load(Ordering::Relaxed) { break; }
-                shared.add_records(&batch, &mp);
+            for batch in fuse_rx {
+                if cancelled_for_fuse.load(Ordering::Relaxed) {
+                    break;
+                }
+                shared.add_records(&batch, &fuse_path);
             }
         });
 
         let vm = JAVA_VM.lock().unwrap().clone();
         let serial_bg = serial.clone();
-        let device_name_bg = device_name.clone();
         let mount_path_bg = mount_path.clone();
-
+        let device_name_bg = device_name.clone();
         std::thread::spawn(move || {
             indexing_thread(
-                device_for_indexing,
-                bg_storages,
-                storage_info_for_bg,
+                storages,
                 mount_path_bg,
                 serial_bg,
                 device_name_bg,
                 fuse_tx,
                 cancelled,
+                cancellable,
                 vm,
             );
         });
 
-        lin_log!(crate::lin_logger::LEVEL_INFO, "mtp_bridge", "Fast mount complete for {} - indexing in background", serial);
+        lin_log!(crate::lin_logger::LEVEL_INFO, "mtp_bridge",
+            "Mounted {} through the active GVFS MTP session; PITS indexing started", serial);
         MTP_OK
     })
-}
-
-fn indexing_thread(
-    device: mtp_rs::MtpDevice,
-    storages: Vec<mtp_rs::Storage>,
-    storage_info: Vec<(StorageId, String)>,
-    mount_path: PathBuf,
-    serial: String,
-    _device_name: String,
-    fuse_tx: mpsc::SyncSender<Vec<ImageRecord>>,
-    cancelled: Arc<AtomicBool>,
-    vm: Option<Arc<jni::JavaVM>>,
-) {
-    mtp_runtime().block_on(async {
-        let mut all_records: Vec<ImageRecord> = Vec::new();
-        let start = Instant::now();
-        let trial2_cumulative = std::sync::atomic::AtomicUsize::new(0);
-
-        for (storage, (sid, sname)) in storages.iter().zip(storage_info.iter()) {
-            if cancelled.load(Ordering::Relaxed) { break; }
-
-            let smp = mount_path.join(&sname);
-            lin_log!(crate::lin_logger::LEVEL_INFO, "mtp_bridge", "Indexing storage {} ({})...", sid.0, sname);
-
-            let on_progress = |count: usize| {
-                if let Some(ref vm) = vm {
-                    let _ = with_jni_env(vm, |env| {
-                        notify_indexing_progress(env, &serial, count);
-                        Ok(())
-                    });
-                }
-            };
-
-            let on_folder_batch = &|batch: &[ImageRecord]| {
-                if cancelled.load(Ordering::Relaxed) { return; }
-                let prev = trial2_cumulative.fetch_add(batch.len(), Ordering::Relaxed);
-                let cumulative = prev + batch.len();
-                let _ = fuse_tx.send(batch.to_vec());
-                if let Some(ref vm) = vm {
-                    let batch_tsv = encode_image_records(batch);
-                    let _ = with_jni_env(vm, |env| {
-                        notify_indexing_batch(env, &serial, cumulative, &batch_tsv);
-                        Ok(())
-                    });
-                }
-            };
-
-            let records = build_fast_index(
-                &device, storage, &sname, &smp, &cancelled,
-                &|batch, count| {
-                    if cancelled.load(Ordering::Relaxed) { return; }
-                    let _ = fuse_tx.send(batch.to_vec());
-                    if let Some(ref vm) = vm {
-                        let batch_tsv = encode_image_records(batch);
-                        let _ = with_jni_env(vm, |env| {
-                            notify_indexing_batch(env, &serial, count, &batch_tsv);
-                            Ok(())
-                        });
-                    }
-                },
-                Some(&on_progress),
-                Some(on_folder_batch),
-            ).await;
-
-            all_records.extend(records);
-        }
-
-        if cancelled.load(Ordering::Relaxed) {
-            lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge", "Indexing cancelled for {}", serial);
-            return;
-        }
-
-        all_records.sort_by(|a, b| b.mtime.cmp(&a.mtime).then(a.handle.cmp(&b.handle)));
-        let final_tsv = encode_image_records(&all_records);
-        let elapsed = start.elapsed().as_millis();
-        let count = all_records.len();
-
-        let di = device.device_info();
-        let is_samsung = di.vendor_extension_desc.to_lowercase().contains("samsung.com/kies")
-            || di.manufacturer.to_lowercase().contains("samsung");
-        let restricted = count == 0 && is_samsung;
-
-        lin_log!(crate::lin_logger::LEVEL_INFO, "mtp_bridge", "Indexing complete for {}: {} images in {} (restricted={})", serial, count, crate::lin_logger::format_duration(elapsed as u64), restricted);
-
-        let trial2_total = trial2_cumulative.load(Ordering::Relaxed);
-        if trial2_total > 0 && trial2_total != count {
-            lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge",
-                "Warning: Trial 2 sent {} images, but final index has {}",
-                trial2_total, count
-            );
-        }
-
-        let mut mounts = MOUNTS.lock().unwrap();
-        if let Some(entry) = mounts.get_mut(&serial) {
-            entry.image_index_tsv = final_tsv;
-            entry.image_count = count;
-            entry.index_state = IndexState::Ready;
-        }
-        drop(mounts);
-
-        if let Some(ref vm) = vm {
-            let _ = with_jni_env(vm, |env| {
-                notify_indexing_ready(env, &serial, count, elapsed.try_into().unwrap_or(0), restricted);
-                Ok(())
-            });
-        }
-    });
 }
 
 pub(crate) fn with_jni_env<F, R>(vm: &JavaVM, f: F) -> Result<R, jni::errors::Error>
@@ -1832,12 +1169,9 @@ where
     for attempt in 0..3 {
         match vm.attach_current_thread() {
             Ok(mut guard) => return f(&mut guard),
-            Err(e) => {
-                tracing::warn!(
-                    "with_jni_env: attach_current_thread attempt {}/3 failed: {}",
-                    attempt + 1, e
-                );
-                last_err = Some(e);
+            Err(error) => {
+                tracing::warn!("with_jni_env attach attempt {}/3 failed: {}", attempt + 1, error);
+                last_err = Some(error);
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
@@ -1846,10 +1180,7 @@ where
 }
 
 fn notify_indexing_progress(env: &mut JNIEnv, serial: &str, count: usize) {
-    let json = serde_json::json!({
-        "serial": serial,
-        "count": count,
-    });
+    let json = serde_json::json!({ "serial": serial, "count": count });
     call_mtp_callback(env, "onIndexingProgress", serial, &json.to_string());
 }
 
@@ -1875,33 +1206,24 @@ fn notify_indexing_ready(env: &mut JNIEnv, serial: &str, total: usize, elapsed_m
 }
 
 fn notify_indexing_failed(env: &mut JNIEnv, serial: &str, message: &str) {
-    let json = serde_json::json!({
-        "serial": serial,
-        "message": message,
-    });
+    let json = serde_json::json!({ "serial": serial, "message": message });
     call_mtp_callback(env, "onIndexingFailed", serial, &json.to_string());
 }
 
 fn call_mtp_callback(env: &mut JNIEnv, method: &str, serial: &str, json: &str) {
     let cls = match env.find_class("com/soufianodev/lingallery/native/mtp/NativeMtpBridge") {
-        Ok(c) => c,
-        Err(e) => { tracing::warn!("find_class NativeMtpBridge: {:?}", e); return; }
+        Ok(class) => class,
+        Err(error) => { tracing::warn!("find NativeMtpBridge: {:?}", error); return; }
     };
-    let j_serial = match env.new_string(serial) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let j_json = match env.new_string(json) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    if let Err(e) = env.call_static_method(
+    let j_serial = match env.new_string(serial) { Ok(value) => value, Err(_) => return };
+    let j_json = match env.new_string(json) { Ok(value) => value, Err(_) => return };
+    if let Err(error) = env.call_static_method(
         cls,
         method,
         "(Ljava/lang/String;Ljava/lang/String;)V",
         &[(&j_serial).into(), (&j_json).into()],
     ) {
-        tracing::warn!("{} {}: {:?}", method, serial, e);
+        tracing::warn!("{} {}: {:?}", method, serial, error);
     }
 }
 
@@ -1912,26 +1234,26 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
     serial_jstr: JString,
 ) -> jboolean {
     let serial: String = match env.get_string(&serial_jstr) {
-        Ok(s) => s.into(),
+        Ok(value) => value.into(),
         Err(_) => return JNI_FALSE,
     };
 
     if let Some(cancelled) = CANCEL_FLAGS.lock().unwrap().remove(&serial) {
         cancelled.store(true, Ordering::Relaxed);
     }
+    if let Some(cancellable) = GIO_CANCELLABLES.lock().unwrap().remove(&serial) {
+        cancellable.cancel();
+    }
 
-    let entry = {
-        let mut mounts = MOUNTS.lock().unwrap();
-        mounts.remove(&serial)
-    };
-
+    let entry = MOUNTS.lock().unwrap().remove(&serial);
     match entry {
-        Some(mount_entry) => {
-            let mp = mount_entry.mount_path.to_string_lossy().to_string();
+        Some(mount) => {
+            let path = mount.mount_path.to_string_lossy().to_string();
             let _ = std::process::Command::new("fusermount")
-                .args(["-u", &mp])
+                .args(["-u", &path])
                 .output();
-            tracing::info!("Unmounted MTP device {}", serial);
+            lin_log!(crate::lin_logger::LEVEL_INFO, "mtp_bridge",
+                "Unmounted LinGallery read-through view for {}", serial);
             JNI_TRUE
         }
         None => JNI_FALSE,
@@ -1945,50 +1267,34 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
     serial_jstr: JString,
 ) -> jlong {
     let serial: String = match env.get_string(&serial_jstr) {
-        Ok(s) => s.into(),
+        Ok(value) => value.into(),
         Err(_) => return 0,
     };
 
-    CANCEL_FLAGS.lock().unwrap().remove(&serial);
+    if let Some(cancelled) = CANCEL_FLAGS.lock().unwrap().remove(&serial) {
+        cancelled.store(true, Ordering::Relaxed);
+    }
+    if let Some(cancellable) = GIO_CANCELLABLES.lock().unwrap().remove(&serial) {
+        cancellable.cancel();
+    }
 
-    let bytes_freed = {
-        let mut mounts = MOUNTS.lock().unwrap();
-        mounts.remove(&serial)
-            .map(|e| e.image_index_tsv.len() as jlong)
-            .unwrap_or(0)
-    };
-
-    tracing::info!(
-        "Deep native cleanup for {}: {} bytes freed",
-        serial,
-        bytes_freed
-    );
-
-    let json = serde_json::json!({
-        "serial": serial,
-        "bytes_freed": bytes_freed,
-    });
-    call_mtp_callback(
-        &mut env,
-        "onDeviceCleanupComplete",
-        &serial,
-        &json.to_string(),
-    );
-
+    let bytes_freed = MOUNTS.lock().unwrap().remove(&serial)
+        .map(|entry| entry.image_index_tsv.len() as jlong)
+        .unwrap_or(0);
+    tracing::info!("Cleanup for {}: {} bytes freed", serial, bytes_freed);
+    let json = serde_json::json!({ "serial": serial, "bytes_freed": bytes_freed });
+    call_mtp_callback(&mut env, "onDeviceCleanupComplete", &serial, &json.to_string());
     bytes_freed
 }
 
 fn call_void_static(env: &mut JNIEnv, class_name: &str, method: &str, sig: &str, arg: &str) {
-    let cls = match env.find_class(class_name) {
-        Ok(c) => c,
-        Err(e) => { tracing::warn!("find_class {}: {:?}", class_name, e); return; }
+    let class = match env.find_class(class_name) {
+        Ok(class) => class,
+        Err(error) => { tracing::warn!("find_class {}: {:?}", class_name, error); return; }
     };
-    let j_arg = match env.new_string(arg) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    if let Err(e) = env.call_static_method(cls, method, sig, &[(&j_arg).into()]) {
-        tracing::warn!("call_static {} {}: {:?}", method, arg, e);
+    let j_arg = match env.new_string(arg) { Ok(value) => value, Err(_) => return };
+    if let Err(error) = env.call_static_method(class, method, sig, &[(&j_arg).into()]) {
+        tracing::warn!("call_static {}: {:?}", method, error);
     }
 }
 
@@ -2013,24 +1319,263 @@ pub fn notify_device_disconnected(env: &mut JNIEnv, serial: &str) {
 }
 
 pub fn notify_device_error(env: &mut JNIEnv, serial: &str, message: &str) {
-    let cls = match env.find_class("com/soufianodev/lingallery/native/mtp/NativeMtpBridge") {
-        Ok(c) => c,
-        Err(e) => { tracing::warn!("find_class NativeMtpBridge: {:?}", e); return; }
+    let class = match env.find_class("com/soufianodev/lingallery/native/mtp/NativeMtpBridge") {
+        Ok(class) => class,
+        Err(error) => { tracing::warn!("find NativeMtpBridge: {:?}", error); return; }
     };
-    let j_serial = match env.new_string(serial) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let j_msg = match env.new_string(message) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    if let Err(e) = env.call_static_method(
-        cls,
+    let j_serial = match env.new_string(serial) { Ok(value) => value, Err(_) => return };
+    let j_message = match env.new_string(message) { Ok(value) => value, Err(_) => return };
+    if let Err(error) = env.call_static_method(
+        class,
         "onDeviceError",
         "(Ljava/lang/String;Ljava/lang/String;)V",
-        &[(&j_serial).into(), (&j_msg).into()],
+        &[(&j_serial).into(), (&j_message).into()],
     ) {
-        tracing::warn!("onDeviceError {} {}: {:?}", serial, message, e);
+        tracing::warn!("onDeviceError {}: {:?}", serial, error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_filter_keeps_image_mime_and_supported_extensions() {
+        let mime_only = GvfsEntry {
+            name: "capture.raw".to_string(),
+            uri: "mtp://unit/storage/capture.raw".to_string(),
+            is_dir: false,
+            size: 12,
+            modified_ms: 1,
+            content_type: "image/x-raw".to_string(),
+        };
+        let extension_only = GvfsEntry {
+            name: "capture.heic".to_string(),
+            uri: "mtp://unit/storage/capture.heic".to_string(),
+            is_dir: false,
+            size: 12,
+            modified_ms: 1,
+            content_type: String::new(),
+        };
+        let document = GvfsEntry {
+            name: "notes.txt".to_string(),
+            uri: "mtp://unit/storage/notes.txt".to_string(),
+            is_dir: false,
+            size: 12,
+            modified_ms: 1,
+            content_type: "text/plain".to_string(),
+        };
+
+        assert!(is_supported_image(&mime_only));
+        assert!(is_supported_image(&extension_only));
+        assert!(!is_supported_image(&document));
+    }
+
+    #[test]
+    fn android_folder_only_enqueues_media_child() {
+        let allowed = GvfsEntry {
+            name: "media".to_string(),
+            uri: "mtp://unit/storage/Android/media".to_string(),
+            is_dir: true,
+            size: 0,
+            modified_ms: 0,
+            content_type: String::new(),
+        };
+        let denied = GvfsEntry { name: "data".to_string(), uri: "mtp://unit/storage/Android/data".to_string(), ..allowed.clone() };
+        assert!(should_enqueue_folder(true, &allowed.name));
+        assert!(!should_enqueue_folder(true, &denied.name));
+        assert!(!should_enqueue_folder(false, "Music"));
+        assert!(should_enqueue_folder(false, "Pictures"));
+    }
+
+    struct MockProvider {
+        directories: HashMap<String, Vec<GvfsEntry>>,
+    }
+
+    impl DirectoryProvider for MockProvider {
+        fn enumerate(
+            &self,
+            uri: String,
+            cancellable: gio::Cancellable,
+        ) -> DirectoryFuture<'_> {
+            Box::pin(async move {
+                if cancellable.is_cancelled() {
+                    return Err("cancelled".to_string());
+                }
+                Ok(self.directories.get(&uri).cloned().unwrap_or_default())
+            })
+        }
+    }
+
+    fn mock_entry(name: &str, uri: &str, is_dir: bool) -> GvfsEntry {
+        GvfsEntry {
+            name: name.to_string(),
+            uri: uri.to_string(),
+            is_dir,
+            size: if is_dir { 0 } else { 128 },
+            modified_ms: 1,
+            content_type: if is_dir { String::new() } else { "image/jpeg".to_string() },
+        }
+    }
+
+    fn storage_root() -> StorageRoot {
+        StorageRoot {
+            name: "Internal storage".to_string(),
+            uri: "mtp://unit/storage".to_string(),
+        }
+    }
+
+    #[test]
+    fn pits_mock_preserves_bfs_filters_deduplication_and_incremental_batches() {
+        mtp_runtime().block_on(async {
+            let root = storage_root();
+            let mut directories = HashMap::new();
+            directories.insert(root.uri.clone(), vec![
+                mock_entry("root.jpg", "mtp://unit/storage/root.jpg", false),
+                mock_entry("Album", "mtp://unit/storage/Album", true),
+                mock_entry("Android", "mtp://unit/storage/Android", true),
+                mock_entry("NoMedia", "mtp://unit/storage/NoMedia", true),
+                mock_entry("Music", "mtp://unit/storage/Music", true),
+            ]);
+            directories.insert("mtp://unit/storage/Album".to_string(), vec![
+                mock_entry("first.jpg", "mtp://unit/storage/Album/first.jpg", false),
+                mock_entry("first.jpg", "mtp://unit/storage/Album/first.jpg", false),
+                mock_entry("Nested", "mtp://unit/storage/Album/Nested", true),
+            ]);
+            directories.insert("mtp://unit/storage/Album/Nested".to_string(), vec![
+                mock_entry("second.png", "mtp://unit/storage/Album/Nested/second.png", false),
+            ]);
+            directories.insert("mtp://unit/storage/Android".to_string(), vec![
+                mock_entry("media", "mtp://unit/storage/Android/media", true),
+                mock_entry("data", "mtp://unit/storage/Android/data", true),
+            ]);
+            directories.insert("mtp://unit/storage/Android/media".to_string(), vec![
+                mock_entry("Pictures", "mtp://unit/storage/Android/media/Pictures", true),
+            ]);
+            directories.insert("mtp://unit/storage/Android/media/Pictures".to_string(), vec![
+                mock_entry("shared.avif", "mtp://unit/storage/Android/media/Pictures/shared.avif", false),
+            ]);
+            directories.insert("mtp://unit/storage/Android/data".to_string(), vec![
+                mock_entry("private.jpg", "mtp://unit/storage/Android/data/private.jpg", false),
+            ]);
+            directories.insert("mtp://unit/storage/NoMedia".to_string(), vec![
+                mock_entry(".nomedia", "mtp://unit/storage/NoMedia/.nomedia", false),
+                mock_entry("hidden.jpg", "mtp://unit/storage/NoMedia/hidden.jpg", false),
+                mock_entry("Nested", "mtp://unit/storage/NoMedia/Nested", true),
+            ]);
+            directories.insert("mtp://unit/storage/NoMedia/Nested".to_string(), vec![
+                mock_entry("hidden-deep.jpg", "mtp://unit/storage/NoMedia/Nested/hidden-deep.jpg", false),
+            ]);
+            directories.insert("mtp://unit/storage/Music".to_string(), vec![
+                mock_entry("audio-cover.jpg", "mtp://unit/storage/Music/audio-cover.jpg", false),
+            ]);
+
+            let provider: Arc<dyn DirectoryProvider> = Arc::new(MockProvider { directories });
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let batches = Mutex::new(Vec::<usize>::new());
+            let progress = Mutex::new(Vec::<usize>::new());
+            let on_batch = |batch: &[ImageRecord], _count: usize| {
+                batches.lock().unwrap().push(batch.len());
+            };
+            let on_progress = |count: usize| {
+                progress.lock().unwrap().push(count);
+            };
+
+            let records = pits_index_storage(
+                provider,
+                &root,
+                Path::new("/tmp/lingallery-pits-test"),
+                gio::Cancellable::new(),
+                cancelled,
+                0,
+                &on_progress,
+                &on_batch,
+            ).await.unwrap();
+
+            let names: HashSet<String> = records.iter().map(|record| record.filename.clone()).collect();
+            assert_eq!(names, HashSet::from([
+                "root.jpg".to_string(),
+                "first.jpg".to_string(),
+                "second.png".to_string(),
+                "shared.avif".to_string(),
+            ]));
+            assert_eq!(records.len(), 4);
+            assert_eq!(records.iter().filter(|record| record.uri.ends_with("/first.jpg")).count(), 1);
+            assert!(records.iter().all(|record| !record.uri.contains("/Android/data/")));
+            assert!(records.iter().all(|record| !record.uri.contains("/NoMedia/")));
+            assert!(records.iter().all(|record| !record.uri.contains("/Music/")));
+            assert_eq!(batches.lock().unwrap().iter().sum::<usize>(), 4);
+            assert!(batches.lock().unwrap().len() >= 3);
+            assert!(progress.lock().unwrap().iter().max() == Some(&4));
+        });
+    }
+
+    #[test]
+    fn pits_mock_enforces_maximum_depth() {
+        mtp_runtime().block_on(async {
+            let root = storage_root();
+            let mut directories = HashMap::new();
+            directories.insert(root.uri.clone(), vec![
+                mock_entry("level-1", "mtp://unit/storage/level-1", true),
+            ]);
+            for level in 1..=10 {
+                let uri = format!("mtp://unit/storage/{}", (1..=level).map(|n| format!("level-{n}")).collect::<Vec<_>>().join("/"));
+                let mut children = Vec::new();
+                if level < 11 {
+                    children.push(mock_entry(
+                        &format!("level-{}", level + 1),
+                        &format!("{uri}/level-{}", level + 1),
+                        true,
+                    ));
+                }
+                if level == 10 {
+                    children.push(mock_entry("depth-10.jpg", &format!("{uri}/depth-10.jpg"), false));
+                }
+                directories.insert(uri, children);
+            }
+            let level_11 = format!("mtp://unit/storage/{}", (1..=11).map(|n| format!("level-{n}")).collect::<Vec<_>>().join("/"));
+            directories.insert(level_11.clone(), vec![
+                mock_entry("depth-11.jpg", &format!("{level_11}/depth-11.jpg"), false),
+            ]);
+
+            let provider: Arc<dyn DirectoryProvider> = Arc::new(MockProvider { directories });
+            let records = pits_index_storage(
+                provider,
+                &root,
+                Path::new("/tmp/lingallery-pits-depth"),
+                gio::Cancellable::new(),
+                Arc::new(AtomicBool::new(false)),
+                0,
+                &|_| {},
+                &|_, _| {},
+            ).await.unwrap();
+
+            assert!(records.iter().any(|record| record.filename == "depth-10.jpg"));
+            assert!(!records.iter().any(|record| record.filename == "depth-11.jpg"));
+        });
+    }
+
+    #[test]
+    fn pits_mock_honors_cancellation() {
+        mtp_runtime().block_on(async {
+            let root = storage_root();
+            let mut directories = HashMap::new();
+            directories.insert(root.uri.clone(), vec![
+                mock_entry("photo.jpg", "mtp://unit/storage/photo.jpg", false),
+            ]);
+            let provider: Arc<dyn DirectoryProvider> = Arc::new(MockProvider { directories });
+            let cancelled = Arc::new(AtomicBool::new(true));
+            let records = pits_index_storage(
+                provider,
+                &root,
+                Path::new("/tmp/lingallery-pits-cancel"),
+                gio::Cancellable::new(),
+                cancelled,
+                0,
+                &|_| {},
+                &|_, _| {},
+            ).await.unwrap();
+            assert!(records.is_empty());
+        });
     }
 }

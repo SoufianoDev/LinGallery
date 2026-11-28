@@ -13,12 +13,13 @@ Docker Engine 23.0 or later with BuildKit (enabled by default).
 - Linux (Windows and macOS not tested)
 - JDK 21
 - Rust 1.79 or later
-- libfuse3-dev, libusb-1.0-0-dev, pkg-config
+- libfuse3-dev, libusb-1.0-0-dev, libglib2.0-dev, libudev-dev, pkg-config
 
 #### Runtime requirements
 
 - libfuse3-3 (FUSE library)
-- libusb-1.0-0 (USB library)
+- libusb-1.0-0 (USB device discovery)
+- GVFS with the MTP backend and a mounted device session (shared MTP transport)
 - OpenGL support (Skia rendering backend)
 
 ## Installing Docker
@@ -252,7 +253,8 @@ app/src/main/rust/
   src/
     lib.rs                  -- JNI entry point, allocator
     image_pipeline.rs       -- Skia image decoding
-    mtp_bridge.rs           -- MTP and FUSE mount
+    gvfs_mtp.rs             -- Shared GVFS provider discovery and GIO access
+    mtp_bridge.rs           -- PITS, read-through FUSE, JNI bridge
     device_watcher.rs       -- USB polling
     memory_manager.rs       -- Jemalloc trimming
     lin_logger.rs           -- Logging bridge
@@ -284,7 +286,9 @@ app/src/main/rust/
 | jwalk | 0.8 | Directory traversal |
 | mtp-rs | 0.21 | MTP device protocol |
 | fuser | 0.17 | FUSE filesystem |
-| nusb | 0.2 | USB enumeration |
+| nusb | 0.2 | USB identity enumeration |
+| gio / glib | 0.20 | Shared GVFS MTP access |
+| udev | 0.9 | Match USB serial to GVFS host identity |
 | tokio | 1 | Async runtime |
 | image | 0.25 | Image decoding |
 | tikv-jemallocator | 0.7 | Memory allocator |

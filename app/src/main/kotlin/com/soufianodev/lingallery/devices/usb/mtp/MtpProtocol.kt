@@ -52,6 +52,7 @@ class MtpProtocol(
         private const val MTP_ERR_MOUNT             = 3
         private const val MTP_ERR_ANDROID_NO_STORAGE = 4
         private const val MTP_ERR_SAMSUNG_RESTRICTED = 5
+        private const val MTP_ERR_PROVIDER_UNAVAILABLE = 6
     }
 
     private val _deviceStates = MutableStateFlow<Map<String, DeviceState>>(emptyMap())
@@ -80,7 +81,6 @@ class MtpProtocol(
     override fun start() {
         if (initialized) return
         cleanupStaleMounts()
-        killCompetingProcesses()
         mountJob = scope.launch {
             EventBus.mtpEvents.collect { event ->
                 handleEvent(event)
@@ -361,7 +361,19 @@ class MtpProtocol(
         LinLogger.d("MtpProtocol", "$name: mounting serial=$serial")
 
         try {
-            when (NativeMtpBridge.probeDevice(serial)) {
+            val probeResult = NativeMtpBridge.probeDevice(serial)
+            when (probeResult) {
+                MTP_OK -> Unit
+                MTP_ERR_PROVIDER_UNAVAILABLE -> {
+                    val reason = "No active GVFS MTP session — open this device in your file manager first. LinGallery will not take ownership of the USB device."
+                    LinLogger.w("MtpProtocol", "$name: $reason")
+                    recordIssue(serial, DeviceIssue.Unknown(code = MTP_ERR_PROVIDER_UNAVAILABLE))
+                    _deviceStates.value = _deviceStates.value + (serial to MtpDeviceState.Error(
+                        serial = serial, manufacturer = manufacturer, model = model, message = reason,
+                    ))
+                    removeActivity(serial)
+                    return null
+                }
                 MTP_ERR_PERMISSION -> {
                     val reason = "Permission denied — unlock your phone and accept the file access prompt"
                     LinLogger.w("MtpProtocol", "$name: probe → $reason")
@@ -394,6 +406,16 @@ class MtpProtocol(
                     removeActivity(serial)
                     return null
                 }
+                else -> {
+                    val reason = "The shared GVFS MTP provider could not be queried"
+                    LinLogger.e("MtpProtocol", "$name: $reason")
+                    recordIssue(serial, DeviceIssue.Unknown(code = probeResult))
+                    _deviceStates.value = _deviceStates.value + (serial to MtpDeviceState.Error(
+                        serial = serial, manufacturer = manufacturer, model = model, message = reason,
+                    ))
+                    removeActivity(serial)
+                    return null
+                }
             }
 
             val mountDir = try {
@@ -410,15 +432,6 @@ class MtpProtocol(
 
             var result = NativeMtpBridge.mountDevice(serial, mountDir)
 
-            if (result == MTP_ERR_PERMISSION || result == MTP_ERR_ANDROID_NO_STORAGE || result == MTP_ERR_MOUNT) {
-                LinLogger.w("MtpProtocol", "$name: first mount attempt returned $result, cleaning up and retrying…")
-                killCompetingProcesses()
-                cleanupStaleMounts()
-                Thread.sleep(500)
-                NativeMtpBridge.registerMountPath(serial, mountDir)
-                result = NativeMtpBridge.mountDevice(serial, mountDir)
-            }
-
             if (result != MTP_OK) {
                 NativeMtpBridge.clearMountPath(serial)
                 try { Files.deleteIfExists(mountDir) } catch (_: Exception) {}
@@ -426,6 +439,7 @@ class MtpProtocol(
                 LinLogger.endBufferedMode()
                 val reason = when (result) {
                     MTP_ERR_PERMISSION         -> "Permission denied — unlock your phone and accept the file access prompt"
+                    MTP_ERR_PROVIDER_UNAVAILABLE -> "No active GVFS MTP session — open this device in your file manager first. LinGallery will not take ownership of the USB device."
                     MTP_ERR_ANDROID_NO_STORAGE -> "Unlock your phone and accept the \"Allow access to device data?\" prompt"
                     MTP_ERR_NO_STORAGE         -> "No accessible storage — unlock your phone and accept the file access prompt"
                     MTP_ERR_MOUNT              -> "FUSE mount failed"
@@ -591,18 +605,6 @@ class MtpProtocol(
         val current = _deviceActivities.value.activities.toMutableMap()
         current.remove(deviceId)
         _deviceActivities.value = DeviceActivityMap(activities = current)
-    }
-
-    private fun killCompetingProcesses() {
-        val targets = listOf("gvfsd-mtp", "gvfs-mtp-volume-monitor", "gvfs-gphoto2-volume-monitor")
-        for (proc in targets) {
-            try {
-                val pb = ProcessBuilder("killall", proc)
-                pb.redirectErrorStream(true)
-                val process = pb.start()
-                process.waitFor()
-            } catch (_: Exception) {}
-        }
     }
 
     private fun cleanupStaleMounts() {
