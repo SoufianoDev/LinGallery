@@ -176,6 +176,12 @@ compose.desktop {
             }
         }
 
+        // Rust resolves these Kotlin members directly through JNI at runtime.
+        // Preserve their names and descriptors in release distributions.
+        buildTypes.release.proguard {
+            configurationFiles.from(project.file("compose-desktop.pro"))
+        }
+
         jvmArgs += listOf(
             "-Djava.library.path=${layout.projectDirectory.dir("src/main/jniLibs").asFile.absolutePath}",
             "-Dskiko.renderApi=OPENGL",

@@ -94,9 +94,26 @@ jobs:
             exit 1
           fi
           jar tf "$sqlite_driver_jar" | grep -qx 'org/sqlite/JDBC.class'
+          jar tf "$sqlite_driver_jar" | grep -qx 'org/sqlite/Function.class'
+          jar tf "$sqlite_driver_jar" | grep -qx 'org/sqlite/Collation.class'
           jar tf "$sqlite_driver_jar" | grep -qx 'META-INF/services/java.sql.Driver'
           grep -Fq "app.classpath=\$APPDIR/$(basename "$sqlite_driver_jar")" \
             "$app_image_dir/lib/app/com.soufianodev.lingallery.cfg"
+
+          app_classpath="$app_image_dir/lib/app/*"
+          bridge_api="$(javap -classpath "$app_classpath" -p -s \
+            com.soufianodev.lingallery.native.mtp.NativeMtpBridge)"
+          grep -Fq 'onDeviceConnected(java.lang.String);' <<<"$bridge_api"
+          grep -Fq 'descriptor: (Ljava/lang/String;)V' <<<"$bridge_api"
+          grep -Fq 'nativeInit();' <<<"$bridge_api"
+          logger_api="$(javap -classpath "$app_classpath" -p -s \
+            com.soufianodev.lingallery.native.LinLogger)"
+          grep -Fq 'nativeLog(int, java.lang.String, java.lang.String);' <<<"$logger_api"
+          grep -Fq 'nativeSetFileLogging(boolean);' <<<"$logger_api"
+          memory_api="$(javap -classpath "$app_classpath" -p -s \
+            com.soufianodev.lingallery.native.MemoryManager)"
+          grep -Fq 'nativeGetMemoryUsage();' <<<"$memory_api"
+          echo "Verified ProGuard-kept SQLite classes and JNI entry points."
 
           cat > "$app_dir/AppRun" <<'EOF'
           #!/bin/sh
