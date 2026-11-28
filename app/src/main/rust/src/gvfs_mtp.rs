@@ -68,9 +68,9 @@ impl GvfsMtpDevice {
                 continue;
             }
 
-            let display_name = mount.child_value(0)
+            let display_name = mount.child_value(2)
                 .get::<String>()
-                .unwrap_or_else(|_| "MTP device".to_string());
+                .unwrap_or_else(|| "MTP device".to_string());
             return Ok(Self {
                 root_uri: root_uri_for_host(&host),
                 host,
@@ -201,7 +201,7 @@ pub fn read_range(
     let file = gio::File::for_uri(uri);
     let stream = file.read(Some(cancellable))
         .context("GVFS could not open the MTP file for reading")?;
-    stream.seek(offset, gio::SeekType::Set, Some(cancellable))
+    stream.seek(offset, glib::SeekType::Set, Some(cancellable))
         .context("GVFS could not seek within the MTP file")?;
     let bytes = stream.read_bytes(length, Some(cancellable))
         .context("GVFS failed to read the MTP file range")?;

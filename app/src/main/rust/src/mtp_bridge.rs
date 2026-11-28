@@ -8,6 +8,7 @@ use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use crate::gvfs_mtp::{self, GvfsEntry, GvfsMtpDevice};
+use gio::prelude::*;
 use crate::lin_log;
 use fuser::{
     AccessFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
@@ -1013,7 +1014,7 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         };
 
         let cancellable = gio::Cancellable::new();
-        match enumerate_directory(provider.root_uri, cancellable).await {
+        match enumerate_directory(&GvfsProvider, provider.root_uri, cancellable).await {
             Ok(entries) if entries.iter().any(|entry| entry.is_dir) => MTP_OK,
             Ok(_) => MTP_ERR_NO_STORAGE,
             Err(error) if error.to_lowercase().contains("permission") => MTP_ERR_PERMISSION,
@@ -1054,7 +1055,7 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         };
 
         let cancellable = gio::Cancellable::new();
-        let root_entries = match enumerate_directory(provider.root_uri.clone(), cancellable.clone()).await {
+        let root_entries = match enumerate_directory(&GvfsProvider, provider.root_uri.clone(), cancellable.clone()).await {
             Ok(entries) => entries,
             Err(error) => {
                 lin_log!(crate::lin_logger::LEVEL_ERROR, "mtp_bridge",
