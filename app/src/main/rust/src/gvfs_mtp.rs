@@ -91,6 +91,11 @@ impl GvfsMtpDevice {
     }
 }
 
+fn modified_time_ms(info: &gio::FileInfo) -> u64 {
+    info.attribute_uint64("time::modified") * 1_000
+        + u64::from(info.attribute_uint32("time::modified-usec")) / 1_000
+}
+
 fn string_from_bytes(bytes: &[u8]) -> Option<String> {
     let value = String::from_utf8_lossy(bytes)
         .trim_end_matches('\0')
@@ -185,8 +190,7 @@ pub fn enumerate_children(uri: &str, cancellable: &gio::Cancellable) -> Result<V
             for info in batch {
                 let name = info.name().to_string_lossy().into_owned();
                 let child = enumerator.child(&info);
-                let modified_ms = u64::from(info.attribute_uint32("time::modified")) * 1_000
-                    + u64::from(info.attribute_uint32("time::modified-usec")) / 1_000;
+                let modified_ms = modified_time_ms(&info);
                 entries.push(GvfsEntry {
                     name,
                     uri: child.uri().to_string(),
@@ -244,6 +248,14 @@ mod tests {
             super::root_uri_for_host("[usb:001,007]"),
             "mtp://%5Busb%3A001%2C007%5D"
         );
+    }
+
+    #[test]
+    fn modification_time_reads_64_bit_seconds_and_microseconds() {
+        let info = gio::FileInfo::new();
+        info.set_attribute_uint64("time::modified", 1_700_000_000);
+        info.set_attribute_uint32("time::modified-usec", 123_456);
+        assert_eq!(super::modified_time_ms(&info), 1_700_000_000_123);
     }
 
     #[test]
