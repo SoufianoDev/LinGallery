@@ -513,6 +513,7 @@ async fn pits_index_storage(
     let visited = Arc::new(Mutex::new(visited));
     let seen_images = Arc::new(Mutex::new(seen_images));
     let found_records = Arc::new(Mutex::new(Vec::<ImageRecord>::new()));
+    let callback_lock = Arc::new(Mutex::new(()));
     let mut workers = Vec::with_capacity(PITS_WORKERS);
 
     for worker_id in 0..PITS_WORKERS {
@@ -522,6 +523,7 @@ async fn pits_index_storage(
         let visited = Arc::clone(&visited);
         let seen_images = Arc::clone(&seen_images);
         let found_records = Arc::clone(&found_records);
+        let callback_lock = Arc::clone(&callback_lock);
         let cancellable = cancellable.clone();
         let cancelled = Arc::clone(&cancelled);
         let provider = Arc::clone(&provider);
@@ -582,6 +584,7 @@ async fn pits_index_storage(
                                 }
 
                                 if !folder_batch.is_empty() {
+                                    let _callback_guard = callback_lock.lock().unwrap();
                                     let count = {
                                         let mut all = found_records.lock().unwrap();
                                         all.extend(folder_batch.iter().cloned());
@@ -1743,7 +1746,9 @@ mod tests {
             assert!(records.iter().all(|record| !record.uri.contains("/Music/")));
             assert_eq!(batches.lock().unwrap().iter().sum::<usize>(), 4);
             assert!(batches.lock().unwrap().len() >= 3);
-            assert!(progress.lock().unwrap().iter().max() == Some(&4));
+            let progress = progress.lock().unwrap();
+            assert_eq!(progress.iter().max(), Some(&4));
+            assert!(progress.windows(2).all(|counts| counts[0] <= counts[1]));
         });
     }
 

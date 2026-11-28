@@ -16,6 +16,7 @@ object NativeMtpBridge {
 
     private val _deviceInfos = ConcurrentHashMap<String, DeviceInfo>()
     private val _accumulatedImages = ConcurrentHashMap<String, MutableList<ImageFile>>()
+    private val accumulatedImagesLock = Any()
 
     data class DeviceInfo(
         val serial: String,
@@ -89,31 +90,37 @@ object NativeMtpBridge {
     }
 
     fun clearAccumulatedBatches() {
-        _accumulatedImages.clear()
+        synchronized(accumulatedImagesLock) {
+            _accumulatedImages.clear()
+        }
         LinLogger.d("NativeMtpBridge", "Accumulated image batches cleared by MemoryManager")
     }
 
     fun appendBatch(serial: String, batchTsv: String) {
-        val images = _accumulatedImages.getOrPut(serial) { mutableListOf() }
         if (batchTsv.isBlank()) return
-        val existingPaths = images.map { it.path }.toHashSet()
-        for (line in batchTsv.lineSequence()) {
-            if (line.isBlank()) continue
-            val parts = line.split('\t')
-            if (parts.size < 5) continue
-            val image = parseMtpLine(parts) ?: continue
-            if (existingPaths.add(image.path)) {
-                images.add(image)
+        synchronized(accumulatedImagesLock) {
+            val images = _accumulatedImages.getOrPut(serial) { mutableListOf() }
+            val existingPaths = images.map { it.path }.toHashSet()
+            for (line in batchTsv.lineSequence()) {
+                if (line.isBlank()) continue
+                val parts = line.split('\t')
+                if (parts.size < 5) continue
+                val image = parseMtpLine(parts) ?: continue
+                if (existingPaths.add(image.path)) {
+                    images.add(image)
+                }
             }
+            images.sortWith(
+                compareByDescending<ImageFile> { it.lastModified }
+                    .thenByDescending { it.path.toString() }
+            )
         }
-        images.sortWith(
-            compareByDescending<ImageFile> { it.lastModified }
-                .thenByDescending { it.path.toString() }
-        )
     }
 
     fun getAccumulatedImages(serial: String): List<ImageFile> {
-        return _accumulatedImages[serial]?.toList() ?: emptyList()
+        return synchronized(accumulatedImagesLock) {
+            _accumulatedImages[serial]?.toList() ?: emptyList()
+        }
     }
 
     fun getNativeIndexedImages(serial: String): List<ImageFile>? {
