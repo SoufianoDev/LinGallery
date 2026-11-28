@@ -113,6 +113,62 @@ jobs:
           memory_api="$(javap -classpath "$app_classpath" -p -s \
             com.soufianodev.lingallery.native.MemoryManager)"
           grep -Fq 'nativeGetMemoryUsage();' <<<"$memory_api"
+          sketch_service='META-INF/services/com.github.panpf.sketch.util.DecoderProvider'
+          sketch_services="$RUNNER_TEMP/sketch-decoder-providers.txt"
+          : > "$sketch_services"
+          for jar_file in "$app_image_dir"/lib/app/*.jar; do
+            if jar tf "$jar_file" | grep -Fqx "$sketch_service"; then
+              unzip -p "$jar_file" "$sketch_service" >> "$sketch_services"
+              printf '\\n' >> "$sketch_services"
+            fi
+          done
+
+          if ! grep -Fq 'com.github.panpf.sketch.decode.internal.GifDecoderProvider' "$sketch_services"; then
+            echo "Sketch GIF DecoderProvider descriptor entry is missing after ProGuard" >&2
+            exit 1
+          fi
+
+          while IFS= read -r provider_line; do
+            provider="${provider_line%%#*}"
+            provider="$(printf '%s' "$provider" | tr -d '[:space:]')"
+            [[ -z "$provider" ]] && continue
+            class_entry="${provider//.//}.class"
+            found=false
+            for jar_file in "$app_image_dir"/lib/app/*.jar; do
+              if jar tf "$jar_file" | grep -Fqx "$class_entry"; then
+                found=true
+                break
+              fi
+            done
+            if [[ "$found" != true ]]; then
+              echo "ServiceLoader provider class is missing after ProGuard: $provider" >&2
+              exit 1
+            fi
+          done < "$sketch_services"
+
+          cat > "$RUNNER_TEMP/SketchServiceLoaderSmokeTest.java" <<'JAVA'
+          import java.util.ServiceLoader;
+
+          public final class SketchServiceLoaderSmokeTest {
+              public static void main(String[] args) throws Exception {
+                  Class<?> service = Class.forName(
+                      "com.github.panpf.sketch.util.DecoderProvider"
+                  );
+                  int count = 0;
+                  for (Object provider : ServiceLoader.load(service)) {
+                      System.out.println("Loaded Sketch decoder provider: " + provider.getClass().getName());
+                      count++;
+                  }
+                  if (count == 0) {
+                      throw new IllegalStateException("Sketch DecoderProvider ServiceLoader returned no providers");
+                  }
+              }
+          }
+          JAVA
+          javac -d "$RUNNER_TEMP" "$RUNNER_TEMP/SketchServiceLoaderSmokeTest.java"
+          java -cp "$RUNNER_TEMP:$app_image_dir/lib/app/*" SketchServiceLoaderSmokeTest
+          echo "Verified Sketch ServiceLoader providers after ProGuard."
+
           echo "Verified ProGuard-kept SQLite classes and JNI entry points."
 
           cat > "$app_dir/AppRun" <<'EOF'
