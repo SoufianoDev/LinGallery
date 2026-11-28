@@ -47,7 +47,13 @@ impl GvfsMtpDevice {
         let mounts = reply.child_value(0);
         for index in 0..mounts.n_children() {
             let mount = mounts.child_value(index);
-            let mount_spec = mount.child_value(10);
+            let Some(mount_spec_index) = mount_spec_index(mount.n_children()) else {
+                continue;
+            };
+            let mount_spec = mount.child_value(mount_spec_index);
+            if mount_spec.n_children() != 2 {
+                continue;
+            }
             let properties = mount_spec.child_value(1);
             let dictionary = glib::VariantDict::new(Some(&properties));
             let Some(mount_type) = dictionary
@@ -94,6 +100,10 @@ impl GvfsMtpDevice {
 fn modified_time_ms(info: &gio::FileInfo) -> u64 {
     info.attribute_uint64("time::modified") * 1_000
         + u64::from(info.attribute_uint32("time::modified-usec")) / 1_000
+}
+
+fn mount_spec_index(field_count: usize) -> Option<usize> {
+    (field_count >= 11).then_some(field_count - 2)
 }
 
 fn string_from_bytes(bytes: &[u8]) -> Option<String> {
@@ -256,6 +266,13 @@ mod tests {
         info.set_attribute_uint64("time::modified", 1_700_000_000);
         info.set_attribute_uint32("time::modified-usec", 123_456);
         assert_eq!(super::modified_time_ms(&info), 1_700_000_000_123);
+    }
+
+    #[test]
+    fn mount_spec_index_supports_legacy_and_current_gvfs_signatures() {
+        assert_eq!(super::mount_spec_index(11), Some(9));
+        assert_eq!(super::mount_spec_index(12), Some(10));
+        assert_eq!(super::mount_spec_index(10), None);
     }
 
     #[test]
