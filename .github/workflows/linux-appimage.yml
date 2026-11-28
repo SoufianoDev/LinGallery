@@ -85,11 +85,12 @@ jobs:
                    "$app_dir/usr/share/icons/hicolor/scalable/apps"
           cp -a "$app_image_dir/." "$app_dir/usr/lib/lingallery/"
 
-          cat > "$app_dir/AppRun" <<EOF
+          cat > "$app_dir/AppRun" <<'EOF'
           #!/bin/sh
           HERE="$(dirname "$(readlink -f "$0")")"
-          exec "$HERE/usr/lib/lingallery/bin/$launcher" "$@"
+          exec "$HERE/usr/lib/lingallery/bin/__APP_LAUNCHER__" "$@"
           EOF
+          sed -i "s/__APP_LAUNCHER__/$launcher/" "$app_dir/AppRun"
           chmod +x "$app_dir/AppRun"
 
           cat > "$app_dir/lingallery.desktop" <<'EOF'
