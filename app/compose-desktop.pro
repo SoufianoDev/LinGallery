@@ -7,9 +7,8 @@
 -keep class org.sqlite.** { *; }
 -keep interface org.sqlite.** { *; }
 
-# Sketch discovers decoder and fetcher implementations through META-INF/services.
-# Preserve service metadata and adapt provider names if the shrinker rewrites classes.
--keepresourcefiles META-INF/services/**
+# ProGuard copies resource files by default. Adapt class names inside Sketch's
+# ServiceLoader descriptors if any provider class is renamed during shrinking.
 -adaptresourcefilecontents META-INF/services/**
 
 # Keep the GIF provider reported in issue #9 and all Sketch provider implementations.
