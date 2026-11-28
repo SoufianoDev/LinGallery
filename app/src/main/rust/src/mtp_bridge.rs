@@ -8,13 +8,13 @@ use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use crate::gvfs_mtp::{self, GvfsEntry, GvfsMtpDevice};
-use gio::prelude::*;
 use crate::lin_log;
 use fuser::{
-    AccessFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
-    Generation, INodeNo, LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData,
-    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, Request,
+    AccessFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
+    INodeNo, LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty,
+    ReplyEntry, ReplyOpen, Request,
 };
+use gio::prelude::*;
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
@@ -38,11 +38,13 @@ const PITS_WORKERS: usize = 2;
 fn mtp_runtime() -> &'static tokio::runtime::Runtime {
     use std::sync::OnceLock;
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("MTP runtime"))
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("MTP runtime")
+    })
 }
 
 fn mtp_io_sem() -> &'static Semaphore {
@@ -71,16 +73,23 @@ impl InodeManager {
     fn new() -> Self {
         let mut entries = HashMap::new();
         let mut children = HashMap::new();
-        entries.insert(ROOT_INO, InodeEntry {
-            parent_ino: 0,
-            name: String::new(),
-            uri: None,
-            is_dir: true,
-            size: 0,
-            mtime: 0,
-        });
+        entries.insert(
+            ROOT_INO,
+            InodeEntry {
+                parent_ino: 0,
+                name: String::new(),
+                uri: None,
+                is_dir: true,
+                size: 0,
+                mtime: 0,
+            },
+        );
         children.insert(ROOT_INO, Vec::new());
-        Self { next_ino: ROOT_INO + 1, entries, children }
+        Self {
+            next_ino: ROOT_INO + 1,
+            entries,
+            children,
+        }
     }
 
     fn alloc(&mut self) -> u64 {
@@ -95,15 +104,21 @@ impl InodeManager {
 
     fn add_storage(&mut self, name: &str) -> u64 {
         let ino = self.alloc();
-        self.entries.insert(ino, InodeEntry {
-            parent_ino: ROOT_INO,
-            name: name.to_string(),
-            uri: None,
-            is_dir: true,
-            size: 0,
-            mtime: 0,
-        });
-        self.children.get_mut(&ROOT_INO).expect("root inode").push((name.to_string(), ino));
+        self.entries.insert(
+            ino,
+            InodeEntry {
+                parent_ino: ROOT_INO,
+                name: name.to_string(),
+                uri: None,
+                is_dir: true,
+                size: 0,
+                mtime: 0,
+            },
+        );
+        self.children
+            .get_mut(&ROOT_INO)
+            .expect("root inode")
+            .push((name.to_string(), ino));
         self.children.insert(ino, Vec::new());
         ino
     }
@@ -118,15 +133,21 @@ impl InodeManager {
         mtime: u64,
     ) -> u64 {
         let ino = self.alloc();
-        self.entries.insert(ino, InodeEntry {
-            parent_ino,
-            name: name.to_string(),
-            uri,
-            is_dir,
-            size,
-            mtime,
-        });
-        self.children.get_mut(&parent_ino).expect("parent inode").push((name.to_string(), ino));
+        self.entries.insert(
+            ino,
+            InodeEntry {
+                parent_ino,
+                name: name.to_string(),
+                uri,
+                is_dir,
+                size,
+                mtime,
+            },
+        );
+        self.children
+            .get_mut(&parent_ino)
+            .expect("parent inode")
+            .push((name.to_string(), ino));
         if is_dir {
             self.children.insert(ino, Vec::new());
         }
@@ -138,7 +159,8 @@ impl InodeManager {
     }
 
     fn storage_ino(&self, name: &str) -> Option<u64> {
-        self.children_of(ROOT_INO).into_iter()
+        self.children_of(ROOT_INO)
+            .into_iter()
             .find(|(storage_name, _)| storage_name == name)
             .map(|(_, ino)| ino)
     }
@@ -163,7 +185,9 @@ impl SharedFsState {
         for storage in storages.iter().filter(|entry| entry.is_dir) {
             inodes.add_storage(&storage.name);
         }
-        Self { inodes: Mutex::new(inodes) }
+        Self {
+            inodes: Mutex::new(inodes),
+        }
     }
 
     fn add_records(&self, records: &[ImageRecord], mount_path: &Path) {
@@ -172,7 +196,8 @@ impl SharedFsState {
             let Ok(relative) = record.virtual_path.strip_prefix(mount_path) else {
                 continue;
             };
-            let segments: Vec<String> = relative.components()
+            let segments: Vec<String> = relative
+                .components()
                 .filter_map(|component| match component {
                     std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
                     _ => None,
@@ -187,7 +212,9 @@ impl SharedFsState {
             };
             for (index, segment) in segments.iter().enumerate().skip(1) {
                 let is_file = index == segments.len() - 1;
-                let existing = inodes.children_of(current).into_iter()
+                let existing = inodes
+                    .children_of(current)
+                    .into_iter()
                     .find(|(name, _)| name == segment)
                     .map(|(_, ino)| ino);
                 if let Some(ino) = existing {
@@ -255,7 +282,11 @@ impl LazyGalleryFs {
         FileAttr {
             ino: INodeNo(ino),
             size: entry.size,
-            blocks: if entry.size > 0 { entry.size / 512 + 1 } else { 0 },
+            blocks: if entry.size > 0 {
+                entry.size / 512 + 1
+            } else {
+                0
+            },
             atime: std::time::UNIX_EPOCH,
             mtime: if entry.mtime > 0 {
                 std::time::UNIX_EPOCH + Duration::from_millis(entry.mtime)
@@ -264,7 +295,11 @@ impl LazyGalleryFs {
             },
             ctime: std::time::UNIX_EPOCH,
             crtime: std::time::UNIX_EPOCH,
-            kind: if entry.is_dir { FileType::Directory } else { FileType::RegularFile },
+            kind: if entry.is_dir {
+                FileType::Directory
+            } else {
+                FileType::RegularFile
+            },
             perm: if entry.is_dir { 0o755 } else { 0o644 },
             nlink: 1,
             uid: 1000,
@@ -316,8 +351,7 @@ static TRACING_INIT: Once = Once::new();
 
 fn is_skipped_folder(name: &str) -> bool {
     let lower = name.to_lowercase();
-    lower.starts_with('.')
-        || matches!(lower.as_str(), "music" | "documents" | "movies")
+    lower.starts_with('.') || matches!(lower.as_str(), "music" | "documents" | "movies")
 }
 
 fn should_enqueue_folder(parent_restricts_to_media: bool, child_name: &str) -> bool {
@@ -332,16 +366,34 @@ fn is_supported_image(entry: &GvfsEntry) -> bool {
     if entry.is_dir {
         return false;
     }
-    let extension = Path::new(&entry.name).extension()
+    let extension = Path::new(&entry.name)
+        .extension()
         .and_then(OsStr::to_str)
         .unwrap_or_default()
         .to_ascii_lowercase();
     entry.content_type.starts_with("image/")
         || matches!(
             extension.as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tiff" | "tif"
-                | "svg" | "heic" | "heif" | "avif" | "gif" | "dng" | "cr2"
-                | "cr3" | "nef" | "arw" | "orf" | "rw2" | "raf"
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "bmp"
+                | "tiff"
+                | "tif"
+                | "svg"
+                | "heic"
+                | "heif"
+                | "avif"
+                | "gif"
+                | "dng"
+                | "cr2"
+                | "cr3"
+                | "nef"
+                | "arw"
+                | "orf"
+                | "rw2"
+                | "raf"
         )
 }
 
@@ -366,7 +418,8 @@ fn encode_image_records(records: &[ImageRecord]) -> String {
         out.push('\t');
         out.push_str(&record.filename);
         out.push('\t');
-        let extension = Path::new(&record.filename).extension()
+        let extension = Path::new(&record.filename)
+            .extension()
             .and_then(OsStr::to_str)
             .map(|value| format!(".{}", value.to_ascii_lowercase()))
             .unwrap_or_default();
@@ -380,30 +433,22 @@ type DirectoryFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Vec<GvfsEntry>, String>> + Send + 'a>>;
 
 trait DirectoryProvider: Send + Sync {
-    fn enumerate(
-        &self,
-        uri: String,
-        cancellable: gio::Cancellable,
-    ) -> DirectoryFuture<'_>;
+    fn enumerate(&self, uri: String, cancellable: gio::Cancellable) -> DirectoryFuture<'_>;
 }
 
 struct GvfsProvider;
 
 impl DirectoryProvider for GvfsProvider {
-    fn enumerate(
-        &self,
-        uri: String,
-        cancellable: gio::Cancellable,
-    ) -> DirectoryFuture<'_> {
+    fn enumerate(&self, uri: String, cancellable: gio::Cancellable) -> DirectoryFuture<'_> {
         Box::pin(async move {
-            let _permit = mtp_io_sem().acquire().await
+            let _permit = mtp_io_sem()
+                .acquire()
+                .await
                 .map_err(|error| format!("MTP I/O limiter closed: {error}"))?;
-            tokio::task::spawn_blocking(move || {
-                gvfs_mtp::enumerate_children(&uri, &cancellable)
-            })
-            .await
-            .map_err(|error| format!("GIO worker failed: {error}"))?
-            .map_err(|error| error.to_string())
+            tokio::task::spawn_blocking(move || gvfs_mtp::enumerate_children(&uri, &cancellable))
+                .await
+                .map_err(|error| format!("GIO worker failed: {error}"))?
+                .map_err(|error| error.to_string())
         })
     }
 }
@@ -425,7 +470,8 @@ async fn pits_index_storage(
     on_progress: &(dyn Fn(usize) + Sync),
     on_batch: &(dyn Fn(&[ImageRecord], usize) + Sync),
 ) -> Result<Vec<ImageRecord>, String> {
-    let root_entries = enumerate_directory(provider.as_ref(), storage.uri.clone(), cancellable.clone()).await?;
+    let root_entries =
+        enumerate_directory(provider.as_ref(), storage.uri.clone(), cancellable.clone()).await?;
     if cancelled.load(Ordering::Relaxed) || cancellable.is_cancelled() {
         return Ok(Vec::new());
     }
@@ -506,7 +552,12 @@ async fn pits_index_storage(
                 };
 
                 if item.depth <= MAX_DEPTH {
-                    let children = enumerate_directory(provider.as_ref(), item.uri.clone(), cancellable.clone()).await;
+                    let children = enumerate_directory(
+                        provider.as_ref(),
+                        item.uri.clone(),
+                        cancellable.clone(),
+                    )
+                    .await;
                     match children {
                         Ok(children) => {
                             let has_nomedia = children.iter().any(|entry| entry.name == ".nomedia");
@@ -519,7 +570,8 @@ async fn pits_index_storage(
                                         break;
                                     }
                                     if is_supported_image(child) {
-                                        let is_new = seen_images.lock().unwrap().insert(child.uri.clone());
+                                        let is_new =
+                                            seen_images.lock().unwrap().insert(child.uri.clone());
                                         if is_new {
                                             folder_batch.push(record_for_entry(
                                                 child,
@@ -544,10 +596,13 @@ async fn pits_index_storage(
                                     if !child.is_dir || child.name == ".nomedia" {
                                         continue;
                                     }
-                                    if should_enqueue_folder(item.restrict_children_to_media, &child.name)
-                                        && item.depth < MAX_DEPTH
+                                    if should_enqueue_folder(
+                                        item.restrict_children_to_media,
+                                        &child.name,
+                                    ) && item.depth < MAX_DEPTH
                                     {
-                                        let is_new = visited.lock().unwrap().insert(child.uri.clone());
+                                        let is_new =
+                                            visited.lock().unwrap().insert(child.uri.clone());
                                         if is_new {
                                             pending.push_back(WorkItem {
                                                 uri: child.uri.clone(),
@@ -585,9 +640,7 @@ async fn pits_index_storage(
 
     futures::future::join_all(workers).await;
     records.extend(found_records.lock().unwrap().iter().cloned());
-    records.sort_by(|left, right| {
-        right.mtime.cmp(&left.mtime).then(left.uri.cmp(&right.uri))
-    });
+    records.sort_by(|left, right| right.mtime.cmp(&left.mtime).then(left.uri.cmp(&right.uri)));
     records.dedup_by(|left, right| left.uri == right.uri);
 
     lin_log!(
@@ -652,7 +705,9 @@ fn indexing_thread(
                 offset,
                 &on_progress,
                 &on_batch,
-            ).await {
+            )
+            .await
+            {
                 Ok(records) => all_records.extend(records),
                 Err(error) => {
                     lin_log!(
@@ -679,13 +734,17 @@ fn indexing_thread(
         }
 
         if cancelled.load(Ordering::Relaxed) || cancellable.is_cancelled() {
-            lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge", "Indexing cancelled for {}", serial);
+            lin_log!(
+                crate::lin_logger::LEVEL_WARN,
+                "mtp_bridge",
+                "Indexing cancelled for {}",
+                serial
+            );
             return;
         }
 
-        all_records.sort_by(|left, right| {
-            right.mtime.cmp(&left.mtime).then(left.uri.cmp(&right.uri))
-        });
+        all_records
+            .sort_by(|left, right| right.mtime.cmp(&left.mtime).then(left.uri.cmp(&right.uri)));
         all_records.dedup_by(|left, right| left.uri == right.uri);
 
         let final_tsv = encode_image_records(&all_records);
@@ -713,7 +772,13 @@ fn indexing_thread(
 
         if let Some(ref vm) = vm {
             let _ = with_jni_env(vm, |env| {
-                notify_indexing_ready(env, &serial, count, elapsed.try_into().unwrap_or(0), restricted);
+                notify_indexing_ready(
+                    env,
+                    &serial,
+                    count,
+                    elapsed.try_into().unwrap_or(0),
+                    restricted,
+                );
                 Ok(())
             });
         }
@@ -766,8 +831,15 @@ impl Filesystem for LazyGalleryFs {
             return;
         }
         if offset <= 1 && current != ROOT_INO {
-            let parent = self.inner.shared.inodes.lock().unwrap()
-                .get(current).map(|entry| entry.parent_ino).unwrap_or(ROOT_INO);
+            let parent = self
+                .inner
+                .shared
+                .inodes
+                .lock()
+                .unwrap()
+                .get(current)
+                .map(|entry| entry.parent_ino)
+                .unwrap_or(ROOT_INO);
             if reply.add(INodeNo(parent), 2, FileType::Directory, "..") {
                 reply.ok();
                 return;
@@ -781,7 +853,11 @@ impl Filesystem for LazyGalleryFs {
                 continue;
             }
             if let Some(entry) = inodes.get(*child_ino) {
-                let kind = if entry.is_dir { FileType::Directory } else { FileType::RegularFile };
+                let kind = if entry.is_dir {
+                    FileType::Directory
+                } else {
+                    FileType::RegularFile
+                };
                 if reply.add(INodeNo(*child_ino), next_offset, kind, name) {
                     break;
                 }
@@ -828,17 +904,16 @@ impl Filesystem for LazyGalleryFs {
         let length = (entry.size - offset).min(u64::from(size)) as usize;
         let cancellable = self.inner.cancellable.clone();
         mtp_runtime().spawn(async move {
-            let permit = match tokio::time::timeout(
-                Duration::from_secs(30),
-                mtp_io_sem().acquire(),
-            ).await {
-                Ok(Ok(permit)) => permit,
-                _ => return reply.error(Errno::ETIMEDOUT),
-            };
+            let permit =
+                match tokio::time::timeout(Duration::from_secs(30), mtp_io_sem().acquire()).await {
+                    Ok(Ok(permit)) => permit,
+                    _ => return reply.error(Errno::ETIMEDOUT),
+                };
             let started = Instant::now();
             let result = tokio::task::spawn_blocking(move || {
                 gvfs_mtp::read_range(&uri, offset, length, &cancellable)
-            }).await;
+            })
+            .await;
             drop(permit);
 
             match result {
@@ -882,7 +957,7 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         tracing_subscriber::fmt()
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"))
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
             )
             .init();
     });
@@ -919,16 +994,22 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
     _class: JClass,
 ) -> jstring {
     let json = match MtpDevice::list_devices() {
-        Ok(devices) => serde_json::Value::Array(devices.iter().map(|device| {
-            serde_json::json!({
-                "serial": device.serial_number.as_deref().unwrap_or(""),
-                "manufacturer": device.manufacturer.as_deref().unwrap_or(""),
-                "model": device.product.as_deref().unwrap_or(""),
-                "vid": device.vendor_id,
-                "pid": device.product_id,
-                "location_id": device.location_id,
-            })
-        }).collect()).to_string(),
+        Ok(devices) => serde_json::Value::Array(
+            devices
+                .iter()
+                .map(|device| {
+                    serde_json::json!({
+                        "serial": device.serial_number.as_deref().unwrap_or(""),
+                        "manufacturer": device.manufacturer.as_deref().unwrap_or(""),
+                        "model": device.product.as_deref().unwrap_or(""),
+                        "vid": device.vendor_id,
+                        "pid": device.product_id,
+                        "location_id": device.location_id,
+                    })
+                })
+                .collect(),
+        )
+        .to_string(),
         Err(_) => "[]".to_string(),
     };
     env.new_string(json).unwrap_or_default().into_raw()
@@ -944,7 +1025,9 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         Ok(value) => value.into(),
         Err(_) => return env.new_string("").unwrap_or_default().into_raw(),
     };
-    let index = MOUNTS.lock().unwrap()
+    let index = MOUNTS
+        .lock()
+        .unwrap()
         .get(&serial)
         .map(|entry| entry.image_index_tsv.clone())
         .unwrap_or_default();
@@ -965,7 +1048,8 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         Some(entry) => serde_json::json!({
             "indexed_images": entry.image_count,
             "index_state": entry.index_state.as_str(),
-        }).to_string(),
+        })
+        .to_string(),
         None => String::new(),
     };
     env.new_string(json).unwrap_or_default().into_raw()
@@ -986,7 +1070,8 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
             "device_name": entry.device_name,
             "state": entry.index_state.as_str(),
             "image_count": entry.image_count,
-        }).to_string(),
+        })
+        .to_string(),
         None => "{}".to_string(),
     };
     env.new_string(json).unwrap_or_default().into_raw()
@@ -1007,8 +1092,13 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         let provider = match GvfsMtpDevice::discover(&serial).await {
             Ok(provider) => provider,
             Err(error) => {
-                lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge",
-                    "No shared GVFS mount for {}: {}", serial, error);
+                lin_log!(
+                    crate::lin_logger::LEVEL_WARN,
+                    "mtp_bridge",
+                    "No shared GVFS mount for {}: {}",
+                    serial,
+                    error
+                );
                 return MTP_ERR_PROVIDER_UNAVAILABLE;
             }
         };
@@ -1019,8 +1109,13 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
             Ok(_) => MTP_ERR_NO_STORAGE,
             Err(error) if error.to_lowercase().contains("permission") => MTP_ERR_PERMISSION,
             Err(error) => {
-                lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge",
-                    "GVFS probe failed for {}: {}", serial, error);
+                lin_log!(
+                    crate::lin_logger::LEVEL_WARN,
+                    "mtp_bridge",
+                    "GVFS probe failed for {}: {}",
+                    serial,
+                    error
+                );
                 MTP_ERR_GENERIC
             }
         }
@@ -1048,18 +1143,34 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         let provider = match GvfsMtpDevice::discover(&serial).await {
             Ok(provider) => provider,
             Err(error) => {
-                lin_log!(crate::lin_logger::LEVEL_WARN, "mtp_bridge",
-                    "Cannot attach to GVFS session for {}: {}", serial, error);
+                lin_log!(
+                    crate::lin_logger::LEVEL_WARN,
+                    "mtp_bridge",
+                    "Cannot attach to GVFS session for {}: {}",
+                    serial,
+                    error
+                );
                 return MTP_ERR_PROVIDER_UNAVAILABLE;
             }
         };
 
         let cancellable = gio::Cancellable::new();
-        let root_entries = match enumerate_directory(&GvfsProvider, provider.root_uri.clone(), cancellable.clone()).await {
+        let root_entries = match enumerate_directory(
+            &GvfsProvider,
+            provider.root_uri.clone(),
+            cancellable.clone(),
+        )
+        .await
+        {
             Ok(entries) => entries,
             Err(error) => {
-                lin_log!(crate::lin_logger::LEVEL_ERROR, "mtp_bridge",
-                    "GVFS storage enumeration failed for {}: {}", serial, error);
+                lin_log!(
+                    crate::lin_logger::LEVEL_ERROR,
+                    "mtp_bridge",
+                    "GVFS storage enumeration failed for {}: {}",
+                    serial,
+                    error
+                );
                 return if error.to_lowercase().contains("permission") {
                     MTP_ERR_PERMISSION
                 } else {
@@ -1067,7 +1178,8 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
                 };
             }
         };
-        let storages: Vec<StorageRoot> = root_entries.iter()
+        let storages: Vec<StorageRoot> = root_entries
+            .iter()
             .filter(|entry| entry.is_dir)
             .map(|entry| StorageRoot {
                 name: entry.name.clone(),
@@ -1084,11 +1196,7 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
             provider.display_name.clone()
         };
 
-        let fs = LazyGalleryFs::new_empty(
-            mount_path.clone(),
-            &root_entries,
-            cancellable.clone(),
-        );
+        let fs = LazyGalleryFs::new_empty(mount_path.clone(), &root_entries, cancellable.clone());
         let shared = Arc::clone(&fs.inner.shared);
 
         let _ = std::process::Command::new("fusermount")
@@ -1105,24 +1213,38 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         {
             Ok(session) => session,
             Err(error) => {
-                lin_log!(crate::lin_logger::LEVEL_ERROR, "mtp_bridge",
-                    "FUSE read-through mount failed for {}: {}", serial, error);
+                lin_log!(
+                    crate::lin_logger::LEVEL_ERROR,
+                    "mtp_bridge",
+                    "FUSE read-through mount failed for {}: {}",
+                    serial,
+                    error
+                );
                 return MTP_ERR_MOUNT;
             }
         };
 
-        MOUNTS.lock().unwrap().insert(serial.clone(), MountEntry {
-            _session: Some(background),
-            mount_path: mount_path.clone(),
-            device_name: device_name.clone(),
-            image_index_tsv: String::new(),
-            image_count: 0,
-            index_state: IndexState::Building,
-        });
+        MOUNTS.lock().unwrap().insert(
+            serial.clone(),
+            MountEntry {
+                _session: Some(background),
+                mount_path: mount_path.clone(),
+                device_name: device_name.clone(),
+                image_index_tsv: String::new(),
+                image_count: 0,
+                index_state: IndexState::Building,
+            },
+        );
 
         let cancelled = Arc::new(AtomicBool::new(false));
-        CANCEL_FLAGS.lock().unwrap().insert(serial.clone(), Arc::clone(&cancelled));
-        GIO_CANCELLABLES.lock().unwrap().insert(serial.clone(), cancellable.clone());
+        CANCEL_FLAGS
+            .lock()
+            .unwrap()
+            .insert(serial.clone(), Arc::clone(&cancelled));
+        GIO_CANCELLABLES
+            .lock()
+            .unwrap()
+            .insert(serial.clone(), cancellable.clone());
 
         let (fuse_tx, fuse_rx) = mpsc::sync_channel::<Vec<ImageRecord>>(32);
         let fuse_path = mount_path.clone();
@@ -1153,8 +1275,12 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
             );
         });
 
-        lin_log!(crate::lin_logger::LEVEL_INFO, "mtp_bridge",
-            "Mounted {} through the active GVFS MTP session; PITS indexing started", serial);
+        lin_log!(
+            crate::lin_logger::LEVEL_INFO,
+            "mtp_bridge",
+            "Mounted {} through the active GVFS MTP session; PITS indexing started",
+            serial
+        );
         MTP_OK
     })
 }
@@ -1171,7 +1297,11 @@ where
         match vm.attach_current_thread() {
             Ok(mut guard) => return f(&mut guard),
             Err(error) => {
-                tracing::warn!("with_jni_env attach attempt {}/3 failed: {}", attempt + 1, error);
+                tracing::warn!(
+                    "with_jni_env attach attempt {}/3 failed: {}",
+                    attempt + 1,
+                    error
+                );
                 last_err = Some(error);
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -1194,7 +1324,13 @@ fn notify_indexing_batch(env: &mut JNIEnv, serial: &str, cumulative: usize, batc
     call_mtp_callback(env, "onIndexingBatch", serial, &json.to_string());
 }
 
-fn notify_indexing_ready(env: &mut JNIEnv, serial: &str, total: usize, elapsed_ms: u64, restricted: bool) {
+fn notify_indexing_ready(
+    env: &mut JNIEnv,
+    serial: &str,
+    total: usize,
+    elapsed_ms: u64,
+    restricted: bool,
+) {
     let status = if restricted { "Restricted" } else { "Ready" };
     let json = serde_json::json!({
         "serial": serial,
@@ -1214,10 +1350,19 @@ fn notify_indexing_failed(env: &mut JNIEnv, serial: &str, message: &str) {
 fn call_mtp_callback(env: &mut JNIEnv, method: &str, serial: &str, json: &str) {
     let cls = match env.find_class("com/soufianodev/lingallery/native/mtp/NativeMtpBridge") {
         Ok(class) => class,
-        Err(error) => { tracing::warn!("find NativeMtpBridge: {:?}", error); return; }
+        Err(error) => {
+            tracing::warn!("find NativeMtpBridge: {:?}", error);
+            return;
+        }
     };
-    let j_serial = match env.new_string(serial) { Ok(value) => value, Err(_) => return };
-    let j_json = match env.new_string(json) { Ok(value) => value, Err(_) => return };
+    let j_serial = match env.new_string(serial) {
+        Ok(value) => value,
+        Err(_) => return,
+    };
+    let j_json = match env.new_string(json) {
+        Ok(value) => value,
+        Err(_) => return,
+    };
     if let Err(error) = env.call_static_method(
         cls,
         method,
@@ -1253,8 +1398,12 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
             let _ = std::process::Command::new("fusermount")
                 .args(["-u", &path])
                 .output();
-            lin_log!(crate::lin_logger::LEVEL_INFO, "mtp_bridge",
-                "Unmounted LinGallery read-through view for {}", serial);
+            lin_log!(
+                crate::lin_logger::LEVEL_INFO,
+                "mtp_bridge",
+                "Unmounted LinGallery read-through view for {}",
+                serial
+            );
             JNI_TRUE
         }
         None => JNI_FALSE,
@@ -1279,21 +1428,35 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         cancellable.cancel();
     }
 
-    let bytes_freed = MOUNTS.lock().unwrap().remove(&serial)
+    let bytes_freed = MOUNTS
+        .lock()
+        .unwrap()
+        .remove(&serial)
         .map(|entry| entry.image_index_tsv.len() as jlong)
         .unwrap_or(0);
     tracing::info!("Cleanup for {}: {} bytes freed", serial, bytes_freed);
     let json = serde_json::json!({ "serial": serial, "bytes_freed": bytes_freed });
-    call_mtp_callback(&mut env, "onDeviceCleanupComplete", &serial, &json.to_string());
+    call_mtp_callback(
+        &mut env,
+        "onDeviceCleanupComplete",
+        &serial,
+        &json.to_string(),
+    );
     bytes_freed
 }
 
 fn call_void_static(env: &mut JNIEnv, class_name: &str, method: &str, sig: &str, arg: &str) {
     let class = match env.find_class(class_name) {
         Ok(class) => class,
-        Err(error) => { tracing::warn!("find_class {}: {:?}", class_name, error); return; }
+        Err(error) => {
+            tracing::warn!("find_class {}: {:?}", class_name, error);
+            return;
+        }
     };
-    let j_arg = match env.new_string(arg) { Ok(value) => value, Err(_) => return };
+    let j_arg = match env.new_string(arg) {
+        Ok(value) => value,
+        Err(_) => return,
+    };
     if let Err(error) = env.call_static_method(class, method, sig, &[(&j_arg).into()]) {
         tracing::warn!("call_static {}: {:?}", method, error);
     }
@@ -1322,10 +1485,19 @@ pub fn notify_device_disconnected(env: &mut JNIEnv, serial: &str) {
 pub fn notify_device_error(env: &mut JNIEnv, serial: &str, message: &str) {
     let class = match env.find_class("com/soufianodev/lingallery/native/mtp/NativeMtpBridge") {
         Ok(class) => class,
-        Err(error) => { tracing::warn!("find NativeMtpBridge: {:?}", error); return; }
+        Err(error) => {
+            tracing::warn!("find NativeMtpBridge: {:?}", error);
+            return;
+        }
     };
-    let j_serial = match env.new_string(serial) { Ok(value) => value, Err(_) => return };
-    let j_message = match env.new_string(message) { Ok(value) => value, Err(_) => return };
+    let j_serial = match env.new_string(serial) {
+        Ok(value) => value,
+        Err(_) => return,
+    };
+    let j_message = match env.new_string(message) {
+        Ok(value) => value,
+        Err(_) => return,
+    };
     if let Err(error) = env.call_static_method(
         class,
         "onDeviceError",
@@ -1382,7 +1554,11 @@ mod tests {
             modified_ms: 0,
             content_type: String::new(),
         };
-        let denied = GvfsEntry { name: "data".to_string(), uri: "mtp://unit/storage/Android/data".to_string(), ..allowed.clone() };
+        let denied = GvfsEntry {
+            name: "data".to_string(),
+            uri: "mtp://unit/storage/Android/data".to_string(),
+            ..allowed.clone()
+        };
         assert!(should_enqueue_folder(true, &allowed.name));
         assert!(!should_enqueue_folder(true, &denied.name));
         assert!(!should_enqueue_folder(false, "Music"));
@@ -1394,11 +1570,7 @@ mod tests {
     }
 
     impl DirectoryProvider for MockProvider {
-        fn enumerate(
-            &self,
-            uri: String,
-            cancellable: gio::Cancellable,
-        ) -> DirectoryFuture<'_> {
+        fn enumerate(&self, uri: String, cancellable: gio::Cancellable) -> DirectoryFuture<'_> {
             Box::pin(async move {
                 if cancellable.is_cancelled() {
                     return Err("cancelled".to_string());
@@ -1415,7 +1587,11 @@ mod tests {
             is_dir,
             size: if is_dir { 0 } else { 128 },
             modified_ms: 1,
-            content_type: if is_dir { String::new() } else { "image/jpeg".to_string() },
+            content_type: if is_dir {
+                String::new()
+            } else {
+                "image/jpeg".to_string()
+            },
         }
     }
 
@@ -1431,45 +1607,87 @@ mod tests {
         mtp_runtime().block_on(async {
             let root = storage_root();
             let mut directories = HashMap::new();
-            directories.insert(root.uri.clone(), vec![
-                mock_entry("root.jpg", "mtp://unit/storage/root.jpg", false),
-                mock_entry("Album", "mtp://unit/storage/Album", true),
-                mock_entry("Android", "mtp://unit/storage/Android", true),
-                mock_entry("NoMedia", "mtp://unit/storage/NoMedia", true),
-                mock_entry("Music", "mtp://unit/storage/Music", true),
-            ]);
-            directories.insert("mtp://unit/storage/Album".to_string(), vec![
-                mock_entry("first.jpg", "mtp://unit/storage/Album/first.jpg", false),
-                mock_entry("first.jpg", "mtp://unit/storage/Album/first.jpg", false),
-                mock_entry("Nested", "mtp://unit/storage/Album/Nested", true),
-            ]);
-            directories.insert("mtp://unit/storage/Album/Nested".to_string(), vec![
-                mock_entry("second.png", "mtp://unit/storage/Album/Nested/second.png", false),
-            ]);
-            directories.insert("mtp://unit/storage/Android".to_string(), vec![
-                mock_entry("media", "mtp://unit/storage/Android/media", true),
-                mock_entry("data", "mtp://unit/storage/Android/data", true),
-            ]);
-            directories.insert("mtp://unit/storage/Android/media".to_string(), vec![
-                mock_entry("Pictures", "mtp://unit/storage/Android/media/Pictures", true),
-            ]);
-            directories.insert("mtp://unit/storage/Android/media/Pictures".to_string(), vec![
-                mock_entry("shared.avif", "mtp://unit/storage/Android/media/Pictures/shared.avif", false),
-            ]);
-            directories.insert("mtp://unit/storage/Android/data".to_string(), vec![
-                mock_entry("private.jpg", "mtp://unit/storage/Android/data/private.jpg", false),
-            ]);
-            directories.insert("mtp://unit/storage/NoMedia".to_string(), vec![
-                mock_entry(".nomedia", "mtp://unit/storage/NoMedia/.nomedia", false),
-                mock_entry("hidden.jpg", "mtp://unit/storage/NoMedia/hidden.jpg", false),
-                mock_entry("Nested", "mtp://unit/storage/NoMedia/Nested", true),
-            ]);
-            directories.insert("mtp://unit/storage/NoMedia/Nested".to_string(), vec![
-                mock_entry("hidden-deep.jpg", "mtp://unit/storage/NoMedia/Nested/hidden-deep.jpg", false),
-            ]);
-            directories.insert("mtp://unit/storage/Music".to_string(), vec![
-                mock_entry("audio-cover.jpg", "mtp://unit/storage/Music/audio-cover.jpg", false),
-            ]);
+            directories.insert(
+                root.uri.clone(),
+                vec![
+                    mock_entry("root.jpg", "mtp://unit/storage/root.jpg", false),
+                    mock_entry("Album", "mtp://unit/storage/Album", true),
+                    mock_entry("Android", "mtp://unit/storage/Android", true),
+                    mock_entry("NoMedia", "mtp://unit/storage/NoMedia", true),
+                    mock_entry("Music", "mtp://unit/storage/Music", true),
+                ],
+            );
+            directories.insert(
+                "mtp://unit/storage/Album".to_string(),
+                vec![
+                    mock_entry("first.jpg", "mtp://unit/storage/Album/first.jpg", false),
+                    mock_entry("first.jpg", "mtp://unit/storage/Album/first.jpg", false),
+                    mock_entry("Nested", "mtp://unit/storage/Album/Nested", true),
+                ],
+            );
+            directories.insert(
+                "mtp://unit/storage/Album/Nested".to_string(),
+                vec![mock_entry(
+                    "second.png",
+                    "mtp://unit/storage/Album/Nested/second.png",
+                    false,
+                )],
+            );
+            directories.insert(
+                "mtp://unit/storage/Android".to_string(),
+                vec![
+                    mock_entry("media", "mtp://unit/storage/Android/media", true),
+                    mock_entry("data", "mtp://unit/storage/Android/data", true),
+                ],
+            );
+            directories.insert(
+                "mtp://unit/storage/Android/media".to_string(),
+                vec![mock_entry(
+                    "Pictures",
+                    "mtp://unit/storage/Android/media/Pictures",
+                    true,
+                )],
+            );
+            directories.insert(
+                "mtp://unit/storage/Android/media/Pictures".to_string(),
+                vec![mock_entry(
+                    "shared.avif",
+                    "mtp://unit/storage/Android/media/Pictures/shared.avif",
+                    false,
+                )],
+            );
+            directories.insert(
+                "mtp://unit/storage/Android/data".to_string(),
+                vec![mock_entry(
+                    "private.jpg",
+                    "mtp://unit/storage/Android/data/private.jpg",
+                    false,
+                )],
+            );
+            directories.insert(
+                "mtp://unit/storage/NoMedia".to_string(),
+                vec![
+                    mock_entry(".nomedia", "mtp://unit/storage/NoMedia/.nomedia", false),
+                    mock_entry("hidden.jpg", "mtp://unit/storage/NoMedia/hidden.jpg", false),
+                    mock_entry("Nested", "mtp://unit/storage/NoMedia/Nested", true),
+                ],
+            );
+            directories.insert(
+                "mtp://unit/storage/NoMedia/Nested".to_string(),
+                vec![mock_entry(
+                    "hidden-deep.jpg",
+                    "mtp://unit/storage/NoMedia/Nested/hidden-deep.jpg",
+                    false,
+                )],
+            );
+            directories.insert(
+                "mtp://unit/storage/Music".to_string(),
+                vec![mock_entry(
+                    "audio-cover.jpg",
+                    "mtp://unit/storage/Music/audio-cover.jpg",
+                    false,
+                )],
+            );
 
             let provider: Arc<dyn DirectoryProvider> = Arc::new(MockProvider { directories });
             let cancelled = Arc::new(AtomicBool::new(false));
@@ -1491,19 +1709,37 @@ mod tests {
                 0,
                 &on_progress,
                 &on_batch,
-            ).await.unwrap();
+            )
+            .await
+            .unwrap();
 
-            let names: HashSet<String> = records.iter().map(|record| record.filename.clone()).collect();
-            assert_eq!(names, HashSet::from([
-                "root.jpg".to_string(),
-                "first.jpg".to_string(),
-                "second.png".to_string(),
-                "shared.avif".to_string(),
-            ]));
+            let names: HashSet<String> = records
+                .iter()
+                .map(|record| record.filename.clone())
+                .collect();
+            assert_eq!(
+                names,
+                HashSet::from([
+                    "root.jpg".to_string(),
+                    "first.jpg".to_string(),
+                    "second.png".to_string(),
+                    "shared.avif".to_string(),
+                ])
+            );
             assert_eq!(records.len(), 4);
-            assert_eq!(records.iter().filter(|record| record.uri.ends_with("/first.jpg")).count(), 1);
-            assert!(records.iter().all(|record| !record.uri.contains("/Android/data/")));
-            assert!(records.iter().all(|record| !record.uri.contains("/NoMedia/")));
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|record| record.uri.ends_with("/first.jpg"))
+                    .count(),
+                1
+            );
+            assert!(records
+                .iter()
+                .all(|record| !record.uri.contains("/Android/data/")));
+            assert!(records
+                .iter()
+                .all(|record| !record.uri.contains("/NoMedia/")));
             assert!(records.iter().all(|record| !record.uri.contains("/Music/")));
             assert_eq!(batches.lock().unwrap().iter().sum::<usize>(), 4);
             assert!(batches.lock().unwrap().len() >= 3);
@@ -1516,11 +1752,18 @@ mod tests {
         mtp_runtime().block_on(async {
             let root = storage_root();
             let mut directories = HashMap::new();
-            directories.insert(root.uri.clone(), vec![
-                mock_entry("level-1", "mtp://unit/storage/level-1", true),
-            ]);
+            directories.insert(
+                root.uri.clone(),
+                vec![mock_entry("level-1", "mtp://unit/storage/level-1", true)],
+            );
             for level in 1..=10 {
-                let uri = format!("mtp://unit/storage/{}", (1..=level).map(|n| format!("level-{n}")).collect::<Vec<_>>().join("/"));
+                let uri = format!(
+                    "mtp://unit/storage/{}",
+                    (1..=level)
+                        .map(|n| format!("level-{n}"))
+                        .collect::<Vec<_>>()
+                        .join("/")
+                );
                 let mut children = Vec::new();
                 if level < 11 {
                     children.push(mock_entry(
@@ -1530,14 +1773,29 @@ mod tests {
                     ));
                 }
                 if level == 10 {
-                    children.push(mock_entry("depth-10.jpg", &format!("{uri}/depth-10.jpg"), false));
+                    children.push(mock_entry(
+                        "depth-10.jpg",
+                        &format!("{uri}/depth-10.jpg"),
+                        false,
+                    ));
                 }
                 directories.insert(uri, children);
             }
-            let level_11 = format!("mtp://unit/storage/{}", (1..=11).map(|n| format!("level-{n}")).collect::<Vec<_>>().join("/"));
-            directories.insert(level_11.clone(), vec![
-                mock_entry("depth-11.jpg", &format!("{level_11}/depth-11.jpg"), false),
-            ]);
+            let level_11 = format!(
+                "mtp://unit/storage/{}",
+                (1..=11)
+                    .map(|n| format!("level-{n}"))
+                    .collect::<Vec<_>>()
+                    .join("/")
+            );
+            directories.insert(
+                level_11.clone(),
+                vec![mock_entry(
+                    "depth-11.jpg",
+                    &format!("{level_11}/depth-11.jpg"),
+                    false,
+                )],
+            );
 
             let provider: Arc<dyn DirectoryProvider> = Arc::new(MockProvider { directories });
             let records = pits_index_storage(
@@ -1549,10 +1807,16 @@ mod tests {
                 0,
                 &|_| {},
                 &|_, _| {},
-            ).await.unwrap();
+            )
+            .await
+            .unwrap();
 
-            assert!(records.iter().any(|record| record.filename == "depth-10.jpg"));
-            assert!(!records.iter().any(|record| record.filename == "depth-11.jpg"));
+            assert!(records
+                .iter()
+                .any(|record| record.filename == "depth-10.jpg"));
+            assert!(!records
+                .iter()
+                .any(|record| record.filename == "depth-11.jpg"));
         });
     }
 
@@ -1561,9 +1825,14 @@ mod tests {
         mtp_runtime().block_on(async {
             let root = storage_root();
             let mut directories = HashMap::new();
-            directories.insert(root.uri.clone(), vec![
-                mock_entry("photo.jpg", "mtp://unit/storage/photo.jpg", false),
-            ]);
+            directories.insert(
+                root.uri.clone(),
+                vec![mock_entry(
+                    "photo.jpg",
+                    "mtp://unit/storage/photo.jpg",
+                    false,
+                )],
+            );
             let provider: Arc<dyn DirectoryProvider> = Arc::new(MockProvider { directories });
             let cancelled = Arc::new(AtomicBool::new(true));
             let records = pits_index_storage(
@@ -1575,7 +1844,9 @@ mod tests {
                 0,
                 &|_| {},
                 &|_, _| {},
-            ).await.unwrap();
+            )
+            .await
+            .unwrap();
             assert!(records.is_empty());
         });
     }

@@ -27,22 +27,22 @@ pub struct GvfsEntry {
 impl GvfsMtpDevice {
     pub async fn discover(serial: &str) -> Result<Self> {
         let hosts = host_candidates(serial).await?;
-        let connection = gio::bus_get_sync(
-            gio::BusType::Session,
-            None::<&gio::Cancellable>,
-        ).context("Cannot connect to the session D-Bus")?;
+        let connection = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
+            .context("Cannot connect to the session D-Bus")?;
 
-        let reply = connection.call_sync(
-            Some(MOUNT_TRACKER_NAME),
-            MOUNT_TRACKER_PATH,
-            MOUNT_TRACKER_INTERFACE,
-            "ListMounts",
-            None,
-            None,
-            gio::DBusCallFlags::NONE,
-            5_000,
-            None::<&gio::Cancellable>,
-        ).context("Cannot query the GVFS mount registry")?;
+        let reply = connection
+            .call_sync(
+                Some(MOUNT_TRACKER_NAME),
+                MOUNT_TRACKER_PATH,
+                MOUNT_TRACKER_INTERFACE,
+                "ListMounts",
+                None,
+                None,
+                gio::DBusCallFlags::NONE,
+                5_000,
+                None::<&gio::Cancellable>,
+            )
+            .context("Cannot query the GVFS mount registry")?;
 
         let mounts = reply.child_value(0);
         for index in 0..mounts.n_children() {
@@ -50,7 +50,10 @@ impl GvfsMtpDevice {
             let mount_spec = mount.child_value(10);
             let properties = mount_spec.child_value(1);
             let dictionary = glib::VariantDict::new(Some(&properties));
-            let Some(mount_type) = dictionary.lookup::<Vec<u8>>("type").ok().flatten()
+            let Some(mount_type) = dictionary
+                .lookup::<Vec<u8>>("type")
+                .ok()
+                .flatten()
                 .and_then(|bytes| string_from_bytes(&bytes))
             else {
                 continue;
@@ -59,7 +62,10 @@ impl GvfsMtpDevice {
                 continue;
             }
 
-            let Some(host) = dictionary.lookup::<Vec<u8>>("host").ok().flatten()
+            let Some(host) = dictionary
+                .lookup::<Vec<u8>>("host")
+                .ok()
+                .flatten()
                 .and_then(|bytes| string_from_bytes(&bytes))
             else {
                 continue;
@@ -68,7 +74,8 @@ impl GvfsMtpDevice {
                 continue;
             }
 
-            let display_name = mount.child_value(2)
+            let display_name = mount
+                .child_value(2)
                 .get::<String>()
                 .unwrap_or_else(|| "MTP device".to_string());
             return Ok(Self {
@@ -82,11 +89,12 @@ impl GvfsMtpDevice {
             "No active GVFS MTP mount matches USB serial {serial}; open the device in a GVFS-based file manager first"
         ))
     }
-
 }
 
 fn string_from_bytes(bytes: &[u8]) -> Option<String> {
-    let value = String::from_utf8_lossy(bytes).trim_end_matches('\0').to_owned();
+    let value = String::from_utf8_lossy(bytes)
+        .trim_end_matches('\0')
+        .to_owned();
     (!value.is_empty()).then_some(value)
 }
 
@@ -104,7 +112,8 @@ async fn host_candidates(serial: &str) -> Result<Vec<String>> {
         .await
         .context("Cannot enumerate USB device identities")?;
 
-    let info = devices.into_iter()
+    let info = devices
+        .into_iter()
         .find(|device| device.serial_number() == Some(serial))
         .ok_or_else(|| anyhow!("USB device with serial {serial} is no longer present"))?;
 
@@ -119,7 +128,11 @@ async fn host_candidates(serial: &str) -> Result<Vec<String>> {
     }
 
     candidates.push(serial.to_string());
-    candidates.push(format!("[usb:{:03},{:03}]", info.busnum(), info.device_address()));
+    candidates.push(format!(
+        "[usb:{:03},{:03}]",
+        info.busnum(),
+        info.device_address()
+    ));
     candidates.sort();
     candidates.dedup();
     Ok(candidates)
@@ -140,7 +153,8 @@ pub fn enumerate_children(uri: &str, cancellable: &gio::Cancellable) -> Result<V
             },
         );
 
-        let enumerator = receiver.await
+        let enumerator = receiver
+            .await
             .map_err(|_| anyhow!("GIO directory enumeration callback was dropped"))?
             .context("GVFS could not open the MTP directory")?;
 
@@ -160,7 +174,8 @@ pub fn enumerate_children(uri: &str, cancellable: &gio::Cancellable) -> Result<V
                 },
             );
 
-            let batch = receiver.await
+            let batch = receiver
+                .await
                 .map_err(|_| anyhow!("GIO batch callback was dropped"))?
                 .context("GVFS failed while reading an MTP directory batch")?;
             if batch.is_empty() {
@@ -178,14 +193,16 @@ pub fn enumerate_children(uri: &str, cancellable: &gio::Cancellable) -> Result<V
                     is_dir: info.file_type() == gio::FileType::Directory,
                     size: info.size().max(0) as u64,
                     modified_ms,
-                    content_type: info.content_type()
+                    content_type: info
+                        .content_type()
                         .map(|value| value.to_string())
                         .unwrap_or_default(),
                 });
             }
         }
 
-        enumerator.close(Some(cancellable))
+        enumerator
+            .close(Some(cancellable))
             .context("GVFS failed to close the MTP directory enumerator")?;
         Ok(entries)
     })
@@ -199,11 +216,14 @@ pub fn read_range(
 ) -> Result<Vec<u8>> {
     let offset = i64::try_from(offset).context("MTP read offset exceeds the GIO range")?;
     let file = gio::File::for_uri(uri);
-    let stream = file.read(Some(cancellable))
+    let stream = file
+        .read(Some(cancellable))
         .context("GVFS could not open the MTP file for reading")?;
-    stream.seek(offset, glib::SeekType::Set, Some(cancellable))
+    stream
+        .seek(offset, glib::SeekType::Set, Some(cancellable))
         .context("GVFS could not seek within the MTP file")?;
-    let bytes = stream.read_bytes(length, Some(cancellable))
+    let bytes = stream
+        .read_bytes(length, Some(cancellable))
         .context("GVFS failed to read the MTP file range")?;
     Ok(bytes.as_ref().to_vec())
 }
