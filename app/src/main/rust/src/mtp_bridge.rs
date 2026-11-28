@@ -1092,8 +1092,17 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
     };
 
     mtp_runtime().block_on(async {
-        let provider = match GvfsMtpDevice::discover(&serial).await {
-            Ok(provider) => provider,
+        match GvfsMtpDevice::discover(&serial).await {
+            Ok(provider) => {
+                lin_log!(
+                    crate::lin_logger::LEVEL_DEBUG,
+                    "mtp_bridge",
+                    "Found active GVFS MTP provider '{}' for {}",
+                    provider.host,
+                    serial
+                );
+                MTP_OK
+            }
             Err(error) => {
                 lin_log!(
                     crate::lin_logger::LEVEL_WARN,
@@ -1102,24 +1111,7 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
                     serial,
                     error
                 );
-                return MTP_ERR_PROVIDER_UNAVAILABLE;
-            }
-        };
-
-        let cancellable = gio::Cancellable::new();
-        match enumerate_directory(&GvfsProvider, provider.root_uri, cancellable).await {
-            Ok(entries) if entries.iter().any(|entry| entry.is_dir) => MTP_OK,
-            Ok(_) => MTP_ERR_NO_STORAGE,
-            Err(error) if error.to_lowercase().contains("permission") => MTP_ERR_PERMISSION,
-            Err(error) => {
-                lin_log!(
-                    crate::lin_logger::LEVEL_WARN,
-                    "mtp_bridge",
-                    "GVFS probe failed for {}: {}",
-                    serial,
-                    error
-                );
-                MTP_ERR_GENERIC
+                MTP_ERR_PROVIDER_UNAVAILABLE
             }
         }
     })
@@ -1177,7 +1169,7 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
                 return if error.to_lowercase().contains("permission") {
                     MTP_ERR_PERMISSION
                 } else {
-                    MTP_ERR_NO_STORAGE
+                    MTP_ERR_GENERIC
                 };
             }
         };
