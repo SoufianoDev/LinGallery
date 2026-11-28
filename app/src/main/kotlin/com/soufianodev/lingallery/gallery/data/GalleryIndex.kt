@@ -3,6 +3,7 @@ package com.soufianodev.lingallery.gallery.data
 import com.soufianodev.lingallery.gallery.GalleryUiState
 import com.soufianodev.lingallery.model.Album
 import com.soufianodev.lingallery.model.ImageFile
+import com.soufianodev.lingallery.native.LinLogger
 import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.Connection
@@ -16,7 +17,7 @@ class GalleryIndex(private val dbPath: Path = defaultDbPath()) {
     private fun conn(): Connection {
         val c = connection
         if (c != null && !c.isClosed) return c
-        Files.createDirectories(dbPath.parent)
+        dbPath.toAbsolutePath().parent?.let { Files.createDirectories(it) }
         try {
             Class.forName("org.sqlite.JDBC", true, GalleryIndex::class.java.classLoader)
         } catch (e: ClassNotFoundException) {
@@ -26,7 +27,12 @@ class GalleryIndex(private val dbPath: Path = defaultDbPath()) {
             )
         }
         val newConn = DriverManager.getConnection("jdbc:sqlite:${dbPath.toAbsolutePath()}")
-        migrate(newConn)
+        try {
+            migrate(newConn)
+        } catch (error: Exception) {
+            try { newConn.close() } catch (_: Exception) {}
+            throw error
+        }
         connection = newConn
         return newConn
     }
@@ -68,8 +74,15 @@ class GalleryIndex(private val dbPath: Path = defaultDbPath()) {
         } catch (_: Exception) {}
     }
 
-    fun loadSnapshot(): GalleryUiState? {
-        val c = conn()
+    fun loadSnapshot(): GalleryUiState? = try {
+        loadSnapshotFromConnection(conn())
+    } catch (error: SQLException) {
+        if (!isDatabaseCorruption(error)) throw error
+        discardCorruptDatabase(error)
+        null
+    }
+
+    private fun loadSnapshotFromConnection(c: Connection): GalleryUiState? {
         val albumRows = c.createStatement().executeQuery(
             "SELECT path, name FROM albums ORDER BY sort_order ASC"
         )
@@ -237,6 +250,50 @@ class GalleryIndex(private val dbPath: Path = defaultDbPath()) {
         rows.close()
         stmt.close()
         return result
+    }
+
+    private fun isDatabaseCorruption(error: SQLException): Boolean {
+        val pending = ArrayDeque<Throwable>()
+        val visited = HashSet<Throwable>()
+        pending.add(error)
+        while (pending.isNotEmpty()) {
+            val current = pending.removeFirst()
+            if (!visited.add(current)) continue
+            if (current is SQLException) {
+                val baseCode = current.errorCode and 0xFF
+                val message = current.message.orEmpty().lowercase()
+                if (baseCode == 11 || baseCode == 26 ||
+                    "database disk image is malformed" in message ||
+                    "file is not a database" in message
+                ) return true
+                current.nextException?.let(pending::add)
+            }
+            current.cause?.let(pending::add)
+        }
+        return false
+    }
+
+    private fun discardCorruptDatabase(error: SQLException) {
+        close()
+        val paths = listOf(
+            dbPath,
+            dbPath.resolveSibling(dbPath.fileName.toString() + "-wal"),
+            dbPath.resolveSibling(dbPath.fileName.toString() + "-shm"),
+        )
+        try {
+            paths.forEach { Files.deleteIfExists(it) }
+            LinLogger.w(
+                "GalleryIndex",
+                "Discarded corrupted gallery cache at $dbPath; the gallery will rebuild it from source files"
+            )
+        } catch (deleteError: Exception) {
+            LinLogger.e(
+                "GalleryIndex",
+                "Could not remove corrupted gallery cache at $dbPath: ${deleteError.message}",
+                deleteError
+            )
+            LinLogger.e("GalleryIndex", "Original SQLite corruption: ${error.message}")
+        }
     }
 
     fun close() {

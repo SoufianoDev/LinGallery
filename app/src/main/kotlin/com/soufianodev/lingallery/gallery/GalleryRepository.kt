@@ -8,6 +8,7 @@ import com.soufianodev.lingallery.gallery.data.FileEvent
 import com.soufianodev.lingallery.gallery.data.ScanEvent
 import com.soufianodev.lingallery.model.Album
 import com.soufianodev.lingallery.model.ImageFile
+import com.soufianodev.lingallery.native.LinLogger
 import com.soufianodev.lingallery.shared.imaging.ImageEditor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -47,11 +48,25 @@ class GalleryRepository(
         fileWatcher.stop()
     }
 
-    fun loadCachedState(): GalleryUiState? =
+    fun loadCachedState(): GalleryUiState? = try {
         galleryIndex.loadSnapshot()
+    } catch (error: Exception) {
+        LinLogger.w(
+            "GalleryRepository",
+            "Gallery cache is unavailable; continuing with a fresh scan: ${error.message}"
+        )
+        null
+    }
 
     fun saveState(state: GalleryUiState) {
-        galleryIndex.saveState(state)
+        try {
+            galleryIndex.saveState(state)
+        } catch (error: Exception) {
+            LinLogger.w(
+                "GalleryRepository",
+                "Could not persist gallery cache; the current session will continue without it: ${error.message}"
+            )
+        }
     }
 
     fun close() {
@@ -111,7 +126,12 @@ class GalleryRepository(
     }
 
     fun readExifCached(path: Path): Map<String, String> {
-        val cached = galleryIndex.loadMetadata(path)
+        val cached = try {
+            galleryIndex.loadMetadata(path)
+        } catch (error: Exception) {
+            LinLogger.w("GalleryRepository", "Could not read cached EXIF for $path: ${error.message}")
+            null
+        }
         if (cached != null) {
             val map = linkedMapOf<String, String>()
             val pairs = cached.removeSurrounding("{", "}")
@@ -125,7 +145,11 @@ class GalleryRepository(
         }
         val result = ImageEditor.readExif(path)
         if (result.isNotEmpty()) {
-            galleryIndex.saveMetadata(path, result.entries.joinToString(", ") { "${it.key}=${it.value}" })
+            try {
+                galleryIndex.saveMetadata(path, result.entries.joinToString(", ") { "${it.key}=${it.value}" })
+            } catch (error: Exception) {
+                LinLogger.w("GalleryRepository", "Could not cache EXIF for $path: ${error.message}")
+            }
         }
         return result
     }
