@@ -147,6 +147,8 @@ dependencies {
     implementation(libs.filekit.dialogs)
 
     implementation(libs.json)
+
+    testImplementation(libs.junit)
 }
 
 configurations.all {

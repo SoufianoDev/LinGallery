@@ -65,7 +65,7 @@ object MemoryManager {
 
     private var monitoringJob: Job? = null
 
-    private external fun nativeGetMemoryUsage(): String
+    private external fun nativeGetMemoryUsage(): String?
     private external fun nativeTrimLevel(level: Int): Long
 
     fun startMonitoring(scope: CoroutineScope) {
@@ -180,7 +180,7 @@ object MemoryManager {
         val jvmPercent = ((jvmUsed * 100) / jvmMax).toInt()
 
         val nativeJson = try {
-            JSONObject(nativeGetMemoryUsage())
+            JSONObject(nativeGetMemoryUsage() ?: "{}")
         } catch (_: Exception) {
             JSONObject()
         }

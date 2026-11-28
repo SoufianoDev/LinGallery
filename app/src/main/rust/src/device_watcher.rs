@@ -144,18 +144,24 @@ fn poll_once() {
                 .iter()
                 .find(|d| d.serial_number.as_deref() == Some(serial.as_str()))
                 .map(|d| {
-                    format!(
-                        r#"{{"serial":"{}","manufacturer":"{}","model":"{}","vid":{},"pid":{},"location_id":{},"detected_at_nanos":{}}}"#,
-                        d.serial_number.as_deref().unwrap_or(""),
-                        d.manufacturer.as_deref().unwrap_or(""),
-                        d.product.as_deref().unwrap_or(""),
-                        d.vendor_id,
-                        d.product_id,
-                        d.location_id,
-                        now,
-                    )
+                    serde_json::json!({
+                        "serial": d.serial_number.as_deref().unwrap_or(""),
+                        "manufacturer": d.manufacturer.as_deref().unwrap_or(""),
+                        "model": d.product.as_deref().unwrap_or(""),
+                        "vid": d.vendor_id,
+                        "pid": d.product_id,
+                        "location_id": d.location_id,
+                        "detected_at_nanos": now,
+                    })
+                    .to_string()
                 })
-                .unwrap_or_else(|| format!(r#"{{"serial":"{}","detected_at_nanos":{}}}"#, serial, now))
+                .unwrap_or_else(|| {
+                    serde_json::json!({
+                        "serial": serial,
+                        "detected_at_nanos": now,
+                    })
+                    .to_string()
+                })
         };
 
         if let Some(vm) = mtp_bridge::JAVA_VM.lock().unwrap().as_ref() {

@@ -53,6 +53,9 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Run JVM tests
+        run: ./gradlew :app:test --no-daemon --stacktrace
+
       - name: Build the packaged desktop application
         run: ./gradlew :app:createReleaseDistributable --no-daemon --stacktrace
 
@@ -84,6 +87,16 @@ jobs:
                    "$app_dir/usr/share/applications" \
                    "$app_dir/usr/share/icons/hicolor/scalable/apps"
           cp -a "$app_image_dir/." "$app_dir/usr/lib/lingallery/"
+
+          sqlite_driver_jar="$(find "$app_image_dir/lib/app" -maxdepth 1 -type f -name 'sqlite-jdbc-*.jar' -print -quit)"
+          if [[ -z "$sqlite_driver_jar" ]]; then
+            echo "SQLite JDBC driver is missing from the packaged runtime classpath" >&2
+            exit 1
+          fi
+          jar tf "$sqlite_driver_jar" | grep -qx 'org/sqlite/JDBC.class'
+          jar tf "$sqlite_driver_jar" | grep -qx 'META-INF/services/java.sql.Driver'
+          grep -Fq "app.classpath=\$APPDIR/$(basename "$sqlite_driver_jar")" \
+            "$app_image_dir/lib/app/com.soufianodev.lingallery.cfg"
 
           cat > "$app_dir/AppRun" <<'EOF'
           #!/bin/sh

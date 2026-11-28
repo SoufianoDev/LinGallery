@@ -1342,21 +1342,33 @@ fn notify_indexing_failed(env: &mut JNIEnv, serial: &str, message: &str) {
     call_mtp_callback(env, "onIndexingFailed", serial, &json.to_string());
 }
 
+fn log_and_clear_jni_exception(env: &mut JNIEnv, context: &str, error: jni::errors::Error) {
+    tracing::warn!("{}: {:?}", context, error);
+    let _ = env.exception_describe();
+    let _ = env.exception_clear();
+}
+
 fn call_mtp_callback(env: &mut JNIEnv, method: &str, serial: &str, json: &str) {
     let cls = match env.find_class("com/soufianodev/lingallery/native/mtp/NativeMtpBridge") {
         Ok(class) => class,
         Err(error) => {
-            tracing::warn!("find NativeMtpBridge: {:?}", error);
+            log_and_clear_jni_exception(env, "find NativeMtpBridge", error);
             return;
         }
     };
     let j_serial = match env.new_string(serial) {
         Ok(value) => value,
-        Err(_) => return,
+        Err(error) => {
+            log_and_clear_jni_exception(env, "create MTP callback serial", error);
+            return;
+        }
     };
     let j_json = match env.new_string(json) {
         Ok(value) => value,
-        Err(_) => return,
+        Err(error) => {
+            log_and_clear_jni_exception(env, "create MTP callback JSON", error);
+            return;
+        }
     };
     if let Err(error) = env.call_static_method(
         cls,
@@ -1364,7 +1376,7 @@ fn call_mtp_callback(env: &mut JNIEnv, method: &str, serial: &str, json: &str) {
         "(Ljava/lang/String;Ljava/lang/String;)V",
         &[(&j_serial).into(), (&j_json).into()],
     ) {
-        tracing::warn!("{} {}: {:?}", method, serial, error);
+        log_and_clear_jni_exception(env, &format!("{} {}", method, serial), error);
     }
 }
 
@@ -1444,16 +1456,19 @@ fn call_void_static(env: &mut JNIEnv, class_name: &str, method: &str, sig: &str,
     let class = match env.find_class(class_name) {
         Ok(class) => class,
         Err(error) => {
-            tracing::warn!("find_class {}: {:?}", class_name, error);
+            log_and_clear_jni_exception(env, &format!("find_class {}", class_name), error);
             return;
         }
     };
     let j_arg = match env.new_string(arg) {
         Ok(value) => value,
-        Err(_) => return,
+        Err(error) => {
+            log_and_clear_jni_exception(env, &format!("create argument for {}", method), error);
+            return;
+        }
     };
     if let Err(error) = env.call_static_method(class, method, sig, &[(&j_arg).into()]) {
-        tracing::warn!("call_static {}: {:?}", method, error);
+        log_and_clear_jni_exception(env, &format!("call_static {}", method), error);
     }
 }
 
@@ -1481,17 +1496,23 @@ pub fn notify_device_error(env: &mut JNIEnv, serial: &str, message: &str) {
     let class = match env.find_class("com/soufianodev/lingallery/native/mtp/NativeMtpBridge") {
         Ok(class) => class,
         Err(error) => {
-            tracing::warn!("find NativeMtpBridge: {:?}", error);
+            log_and_clear_jni_exception(env, "find NativeMtpBridge for onDeviceError", error);
             return;
         }
     };
     let j_serial = match env.new_string(serial) {
         Ok(value) => value,
-        Err(_) => return,
+        Err(error) => {
+            log_and_clear_jni_exception(env, "create onDeviceError serial", error);
+            return;
+        }
     };
     let j_message = match env.new_string(message) {
         Ok(value) => value,
-        Err(_) => return,
+        Err(error) => {
+            log_and_clear_jni_exception(env, "create onDeviceError message", error);
+            return;
+        }
     };
     if let Err(error) = env.call_static_method(
         class,
@@ -1499,7 +1520,7 @@ pub fn notify_device_error(env: &mut JNIEnv, serial: &str, message: &str) {
         "(Ljava/lang/String;Ljava/lang/String;)V",
         &[(&j_serial).into(), (&j_message).into()],
     ) {
-        tracing::warn!("onDeviceError {}: {:?}", serial, error);
+        log_and_clear_jni_exception(env, &format!("onDeviceError {}", serial), error);
     }
 }
 

@@ -16,6 +16,14 @@ class GalleryIndex(private val dbPath: Path = defaultDbPath()) {
         val c = connection
         if (c != null && !c.isClosed) return c
         Files.createDirectories(dbPath.parent)
+        try {
+            Class.forName("org.sqlite.JDBC", true, GalleryIndex::class.java.classLoader)
+        } catch (e: ClassNotFoundException) {
+            throw SQLException(
+                "SQLite JDBC driver (org.xerial:sqlite-jdbc) is missing from the application runtime classpath",
+                e
+            )
+        }
         val newConn = DriverManager.getConnection("jdbc:sqlite:${dbPath.toAbsolutePath()}")
         migrate(newConn)
         connection = newConn

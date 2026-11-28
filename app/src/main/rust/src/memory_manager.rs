@@ -90,15 +90,37 @@ pub fn purge_jemalloc() {
     }
 }
 
+fn report_jni_string_error(env: &mut JNIEnv, stage: &str, error: jni::errors::Error) {
+    lin_log!(
+        crate::lin_logger::LEVEL_ERROR,
+        "memory_manager",
+        "{} failed: {:?}; describing and clearing any pending Java exception",
+        stage,
+        error
+    );
+    let _ = env.exception_describe();
+    let _ = env.exception_clear();
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_soufianodev_lingallery_native_MemoryManager_nativeGetMemoryUsage(
-    env: JNIEnv,
+    mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
     let json = get_memory_usage_json();
-    env.new_string(&json)
-        .unwrap_or_else(|_| env.new_string("{}").expect("Failed to create fallback JNI string"))
-        .into_raw()
+    match env.new_string(&json) {
+        Ok(value) => value.into_raw(),
+        Err(error) => {
+            report_jni_string_error(&mut env, "creating memory usage JSON", error);
+            match env.new_string("{}") {
+                Ok(value) => value.into_raw(),
+                Err(error) => {
+                    report_jni_string_error(&mut env, "creating fallback memory usage JSON", error);
+                    std::ptr::null_mut()
+                }
+            }
+        }
+    }
 }
 
 #[no_mangle]

@@ -312,22 +312,22 @@ object NativeMtpBridge {
 
     private fun parseSingleDeviceJson(json: String): RawDeviceInfo? {
         if (json.isBlank()) return null
-        val fields = json.trim('{', '}').split(",").map { it.split(":", limit = 2) }
-        fun field(name: String): String {
-            val pair = fields.firstOrNull { it.size == 2 && it[0].trim().trim('"') == name }
-            return pair?.get(1)?.trim()?.trim('"')?.replace("\\\"", "\"") ?: ""
+        return try {
+            val value = JSONObject(json)
+            val serial = value.optString("serial").takeIf { it.isNotBlank() } ?: return null
+            RawDeviceInfo(
+                serial = serial,
+                manufacturer = value.optString("manufacturer"),
+                model = value.optString("model"),
+                detectedAtNanos = value.optLong("detected_at_nanos", System.nanoTime())
+                    .takeIf { it > 0L } ?: System.nanoTime(),
+            )
+        } catch (error: Exception) {
+            LinLogger.e(
+                "NativeMtpBridge",
+                "Failed to parse native device information: ${error.stackTraceToString()}"
+            )
+            null
         }
-        fun fieldLong(name: String): Long {
-            val raw = field(name)
-            return raw.toLongOrNull() ?: 0L
-        }
-        val serial = field("serial")
-        if (serial.isBlank()) return null
-        return RawDeviceInfo(
-            serial = serial,
-            manufacturer = field("manufacturer"),
-            model = field("model"),
-            detectedAtNanos = fieldLong("detected_at_nanos"),
-        )
     }
 }
