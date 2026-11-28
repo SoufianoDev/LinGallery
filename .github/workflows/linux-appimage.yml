@@ -154,13 +154,21 @@ jobs:
                   Class<?> service = Class.forName(
                       "com.github.panpf.sketch.util.DecoderProvider"
                   );
+                  boolean gifProviderLoaded = false;
                   int count = 0;
                   for (Object provider : ServiceLoader.load(service)) {
-                      System.out.println("Loaded Sketch decoder provider: " + provider.getClass().getName());
+                      String providerName = provider.getClass().getName();
+                      System.out.println("Loaded Sketch decoder provider: " + providerName);
+                      if ("com.github.panpf.sketch.decode.internal.GifDecoderProvider".equals(providerName)) {
+                          gifProviderLoaded = true;
+                      }
                       count++;
                   }
                   if (count == 0) {
                       throw new IllegalStateException("Sketch DecoderProvider ServiceLoader returned no providers");
+                  }
+                  if (!gifProviderLoaded) {
+                      throw new IllegalStateException("Sketch GIF DecoderProvider was not loaded");
                   }
               }
           }
