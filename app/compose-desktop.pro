@@ -8,5 +8,11 @@
 -keep interface org.sqlite.** { *; }
 
 # Sketch discovers decoder and fetcher implementations through META-INF/services.
+# Preserve service metadata and adapt provider names if the shrinker rewrites classes.
+-keepresourcefiles META-INF/services/**
+-adaptresourcefilecontents META-INF/services/**
+
+# Keep the GIF provider reported in issue #9 and all Sketch provider implementations.
+-keep class com.github.panpf.sketch.decode.internal.GifDecoderProvider { *; }
 -keep class com.github.panpf.sketch.**Provider { *; }
 -keep interface com.github.panpf.sketch.**Provider { *; }
