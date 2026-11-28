@@ -161,7 +161,7 @@ fun ImageDisplay(
                     val renderW = viewportWidth.coerceAtLeast(1)
                     val renderH = viewportHeight.coerceAtLeast(1)
                     val bytes = NativeSvgPipeline.render(
-                        svgDocumentHandle, renderW, renderH
+                        svgDocumentHandle, renderW, renderH, requestId
                     ) ?: return@withContext null
                     NativeImagePipeline.parseResult(
                         requestId,
