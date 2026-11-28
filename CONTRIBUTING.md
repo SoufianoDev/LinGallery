@@ -22,6 +22,14 @@ Docker Engine 23.0 or later with BuildKit (enabled by default).
 - GVFS with the MTP backend and a mounted device session (shared MTP transport)
 - OpenGL support (Skia rendering backend)
 
+#### Shared MTP ownership
+
+LinGallery attaches to an existing GVFS MTP mount through GIO. On GNOME, connect and unlock the phone, open it in Files, then start LinGallery. Both applications use the same `gvfsd-mtp` provider session; Files keeps its normal provider-backed read/write access.
+
+LinGallery's FUSE projection is read-only and is used only to expose indexed photos to the local image pipeline. It does not acquire the USB interface, open a separate `mtp-rs` session, stop GVFS processes, or detach kernel drivers. If no matching GVFS mount exists, the device is reported as unavailable instead of taking ownership from another provider.
+
+KDE's KIO-MTP worker is not integrated. A KIO-only mount cannot currently be shared by LinGallery; use a GVFS-mounted session until a verified KIO session-sharing path is available.
+
 ## Installing Docker
 
 ### Any distribution (convenience script)
@@ -284,7 +292,7 @@ app/src/main/rust/
 |-------|---------|---------|
 | jni | 0.21 | JNI bindings |
 | jwalk | 0.8 | Directory traversal |
-| mtp-rs | 0.21 | MTP device protocol |
+| mtp-rs | 0.21 | USB MTP device discovery |
 | fuser | 0.17 | FUSE filesystem |
 | nusb | 0.2 | USB identity enumeration |
 | gio / glib | 0.20 | Shared GVFS MTP access |

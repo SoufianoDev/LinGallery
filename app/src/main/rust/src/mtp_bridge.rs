@@ -459,6 +459,7 @@ async fn pits_index_storage(
         on_batch(&records, cumulative);
         on_progress(cumulative);
     }
+    let root_image_count = records.len();
 
     let queue = Arc::new(Mutex::new(queue));
     let notify = Arc::new(Notify::new());
@@ -478,7 +479,6 @@ async fn pits_index_storage(
         let cancellable = cancellable.clone();
         let cancelled = Arc::clone(&cancelled);
         let provider = Arc::clone(&provider);
-        let storage_name = storage.name.clone();
         let mount_path = mount_path.to_path_buf();
 
         workers.push(async move {
@@ -533,7 +533,7 @@ async fn pits_index_storage(
                                     let count = {
                                         let mut all = found_records.lock().unwrap();
                                         all.extend(folder_batch.iter().cloned());
-                                        progress_offset + all.len() + records.len()
+                                        progress_offset + all.len() + root_image_count
                                     };
                                     on_batch(&folder_batch, count);
                                     on_progress(count);
@@ -994,7 +994,7 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
 
 #[no_mangle]
 pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridge_nativeProbeDevice(
-    mut env: JNIEnv,
+    env: JNIEnv,
     _class: JClass,
     serial_jstr: JString,
 ) -> jint {
