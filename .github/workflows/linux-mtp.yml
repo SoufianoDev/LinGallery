@@ -8,6 +8,7 @@ on:
       - ".github/workflows/linux-mtp.yml"
       - "app/src/main/rust/**"
       - "app/src/main/kotlin/com/soufianodev/lingallery/devices/usb/mtp/MtpProtocol.kt"
+      - "app/src/main/kotlin/com/soufianodev/lingallery/viewer/ImageDisplay.kt"
       - "docker/Dockerfile"
   workflow_dispatch:
 
