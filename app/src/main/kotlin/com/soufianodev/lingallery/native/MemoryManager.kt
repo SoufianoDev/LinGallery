@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.jetbrains.skia.DirectContext
 import org.json.JSONObject
+import java.util.ServiceConfigurationError
 
 object MemoryManager {
 
@@ -246,6 +247,8 @@ object MemoryManager {
         try {
             SingletonSketch.get(PlatformContext.INSTANCE).memoryCache.clear()
             LinLogger.d("MemoryManager", "Sketch memory cache cleared")
+        } catch (error: ServiceConfigurationError) {
+            LinLogger.e("MemoryManager", "Sketch memory cache is unavailable because a decoder provider failed to load", error)
         } catch (_: Exception) {}
     }
 
@@ -253,12 +256,17 @@ object MemoryManager {
         try {
             SingletonSketch.get(PlatformContext.INSTANCE).resultCache.clear()
             LinLogger.d("MemoryManager", "Sketch result cache cleared")
+        } catch (error: ServiceConfigurationError) {
+            LinLogger.e("MemoryManager", "Sketch result cache is unavailable because a decoder provider failed to load", error)
         } catch (_: Exception) {}
     }
 
     private fun sketchCacheMaxSize(): Long {
         return try {
             SingletonSketch.get(PlatformContext.INSTANCE).memoryCache.maxSize
+        } catch (error: ServiceConfigurationError) {
+            LinLogger.e("MemoryManager", "Sketch cache size is unavailable because a decoder provider failed to load", error)
+            0L
         } catch (_: Exception) {
             0L
         }
