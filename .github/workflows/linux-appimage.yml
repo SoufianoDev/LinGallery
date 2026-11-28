@@ -119,7 +119,7 @@ jobs:
           for jar_file in "$app_image_dir"/lib/app/*.jar; do
             if jar tf "$jar_file" | grep -Fqx "$sketch_service"; then
               unzip -p "$jar_file" "$sketch_service" >> "$sketch_services"
-              printf '\\n' >> "$sketch_services"
+              printf '\n' >> "$sketch_services"
             fi
           done
 
