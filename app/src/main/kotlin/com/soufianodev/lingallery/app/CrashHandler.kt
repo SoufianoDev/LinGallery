@@ -88,7 +88,14 @@ object CrashHandler : Thread.UncaughtExceptionHandler {
     override fun uncaughtException(thread: Thread, throwable: Throwable) {
         val info = CrashInfo(throwable, thread, System.currentTimeMillis(), AppConst.APP_VERSION)
         lastCrash.set(info)
-        if (throwable is VirtualMachineError || throwable is ThreadDeath) {
+        if (throwable is VirtualMachineError) {
+            // A fatal VM condition (most notably OutOfMemoryError) means GUI recovery
+            // cannot be trusted. Hand it to Linux's configured crash handling directly.
+            triggerSystemCrashReporter()
+            delegateToPreviousHandler(thread, throwable)
+            return
+        }
+        if (throwable is ThreadDeath) {
             delegateToPreviousHandler(thread, throwable)
             return
         }

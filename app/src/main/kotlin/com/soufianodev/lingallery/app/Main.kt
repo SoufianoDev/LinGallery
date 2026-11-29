@@ -91,7 +91,9 @@ fun main() = application {
                         val info = crashInfo
                         CrashHandler.markCrashHandled()
                         if (info != null) runCatching { IssueReporter.open("App Crash", info.toIssueBody()) }
-                        crashInfo = null
+                        appScope.cancel()
+                        exitApplication()
+                        exitProcess(1)
                     },
                     onExit = {
                         CrashHandler.markCrashHandled()
