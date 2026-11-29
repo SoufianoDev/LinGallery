@@ -174,7 +174,7 @@ class FileWatcher(
                         StandardWatchEventKinds.ENTRY_MODIFY
                     )
                     watchedDirs.add(dir)
-                } catch (_: IOException) { }
+                } catch (_: Exception) { }
                 return FileVisitResult.CONTINUE
             }
         })
@@ -245,17 +245,19 @@ class FileWatcher(
         try {
             Files.list(dir).use { stream ->
                 stream.forEach { path ->
-                if (path.isDirectory()) {
-                    if (path !in watchedDirs) {
-                        registerTree(path)
-                        events.add(FileEvent.AlbumCreated(path))
+                    if (path.isDirectory()) {
+                        if (path !in watchedDirs) {
+                            registerTree(path)
+                            events.add(FileEvent.AlbumCreated(path))
+                        }
+                    } else if (isSupportedImage(path)) {
+                        events.add(FileEvent.ImageCreated(dir, path))
                     }
-                } else if (isSupportedImage(path)) {
-                    events.add(FileEvent.ImageCreated(dir, path))
-                }
                 }
             }
-        } catch (_: Exception) { }
+        } catch (error: Exception) {
+            LinLogger.w("FileWatcher", "Could not reconcile events after overflow in $dir: ${error.message}")
+        }
         events.add(FileEvent.AlbumModified(dir))
         return events
     }

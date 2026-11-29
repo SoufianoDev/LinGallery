@@ -79,29 +79,32 @@ class GalleryRepository(
         try {
             Files.list(dir).use { stream ->
                 stream.forEach { path ->
-                if (!Files.isDirectory(path)) {
-                    val name = path.fileName.toString()
-                    val dot = name.lastIndexOf('.')
-                    val ext = if (dot >= 0) name.substring(dot).lowercase() else ""
-                    if (ext in AppConst.SUPPORTED_FORMATS) {
-                        try {
-                            val size = Files.size(path)
-                            val mtime = Files.getLastModifiedTime(path)
-                            images.add(
-                                ImageFile(
-                                    path = path,
-                                    name = name,
-                                    extension = ext,
-                                    size = size,
-                                    lastModified = mtime.toMillis()
+                    if (!Files.isDirectory(path)) {
+                        val name = path.fileName.toString()
+                        val dot = name.lastIndexOf('.')
+                        val ext = if (dot >= 0) name.substring(dot).lowercase() else ""
+                        if (ext in AppConst.SUPPORTED_FORMATS) {
+                            try {
+                                images.add(
+                                    ImageFile(
+                                        path = path,
+                                        name = name,
+                                        extension = ext,
+                                        size = Files.size(path),
+                                        lastModified = Files.getLastModifiedTime(path).toMillis()
+                                    )
                                 )
-                            )
-                        } catch (_: Exception) { }
+                            } catch (_: Exception) {
+                                // Ignore files removed or locked while enumerating this album.
+                            }
+                        }
                     }
                 }
-                }
             }
-        } catch (_: Exception) { return null }
+        } catch (_: Exception) {
+            return null
+        }
+
         val sortedImages = images.distinctBy { it.path }.sortedByDescending { it.lastModified }
         if (sortedImages.isEmpty()) return null
         return Album(
@@ -111,7 +114,6 @@ class GalleryRepository(
             previewPath = sortedImages.first().path
         )
     }
-
     fun readImageFileInfo(path: Path): ImageFile? {
         return try {
             val name = path.fileName.toString()

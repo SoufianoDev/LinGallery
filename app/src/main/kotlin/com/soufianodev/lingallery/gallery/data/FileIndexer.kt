@@ -16,11 +16,9 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
-import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
-import java.nio.file.attribute.FileTime
 import java.util.LinkedList
 
 sealed class ScanEvent {
@@ -109,7 +107,6 @@ class FileIndexer(
         val visited = mutableSetOf<Path>()
         var scannedDirs = 0
         var totalImages = 0
-        val seenAlbums = mutableSetOf<Path>()
 
         while (dirQueue.isNotEmpty() && currentCoroutineContext().isActive) {
             val dir = dirQueue.removeFirst()
@@ -123,13 +120,13 @@ class FileIndexer(
             try {
                 Files.list(dir).use { stream ->
                     stream.forEach { entry ->
-                    if (Files.isDirectory(entry)) {
-                        val en = entry.fileName.toString().lowercase()
-                        if (!en.startsWith(".") && en != "lost+found" && en != "android" && en != "music" && en != "movies" && en != "documents") {
-                            subdirs.add(entry)
-                        }
-                    } else {
-                        if (isSupportedImage(entry)) {
+                        if (Files.isDirectory(entry)) {
+                            val en = entry.fileName.toString().lowercase()
+                            if (!en.startsWith(".") && en != "lost+found" && en != "android" &&
+                                en != "music" && en != "movies" && en != "documents") {
+                                subdirs.add(entry)
+                            }
+                        } else if (isSupportedImage(entry)) {
                             try {
                                 val size = Files.size(entry)
                                 val mtime = Files.getLastModifiedTime(entry)
@@ -142,9 +139,10 @@ class FileIndexer(
                                         lastModified = mtime.toMillis()
                                     )
                                 )
-                            } catch (_: Exception) {}
+                            } catch (_: Exception) {
+                                // A file can disappear or become unreadable during a scan.
+                            }
                         }
-                    }
                     }
                 }
             } catch (error: Exception) {
@@ -164,7 +162,6 @@ class FileIndexer(
                     images = sorted,
                     previewPath = sorted.first().path
                 )
-                seenAlbums.add(dir)
                 emit(ScanEvent.AlbumFound(album))
             }
 
@@ -243,7 +240,7 @@ class FileIndexer(
                     }
                 }
             }
-        } catch (_: IOException) { }
+        } catch (_: Exception) { }
 
         val albums = mutableListOf<Album>()
         for ((dir, entry) in dirMap) {
