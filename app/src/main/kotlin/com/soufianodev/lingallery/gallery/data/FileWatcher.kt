@@ -243,7 +243,8 @@ class FileWatcher(
     private fun handleOverflow(dir: Path): List<FileEvent> {
         val events = mutableListOf<FileEvent>()
         try {
-            Files.list(dir).forEach { path ->
+            Files.list(dir).use { stream ->
+                stream.forEach { path ->
                 if (path.isDirectory()) {
                     if (path !in watchedDirs) {
                         registerTree(path)
@@ -252,8 +253,9 @@ class FileWatcher(
                 } else if (isSupportedImage(path)) {
                     events.add(FileEvent.ImageCreated(dir, path))
                 }
+                }
             }
-        } catch (_: IOException) { }
+        } catch (_: Exception) { }
         events.add(FileEvent.AlbumModified(dir))
         return events
     }

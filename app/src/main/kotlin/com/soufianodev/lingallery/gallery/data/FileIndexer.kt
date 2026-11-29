@@ -73,18 +73,23 @@ class FileIndexer(
     ): Flow<ScanEvent> = flow {
         if (NativeScanner.isAvailable) {
             LinLogger.i("FileIndexer", "NativeScanner available, delegating scan")
-            val nativeResult = runCatching { NativeScanner.scanToAlbums(roots) }
-            if (nativeResult.isSuccess) {
-                val albums = nativeResult.getOrThrow()
+            val nativeAlbums = try {
+                NativeScanner.scanToAlbums(roots)
+            } catch (error: LinkageError) {
+                LinLogger.w("FileIndexer", "Native scanner linkage failed; using Kotlin BFS: ${error.message}")
+                null
+            } catch (error: Exception) {
+                LinLogger.w("FileIndexer", "Native scanner failed; using Kotlin BFS: ${error.message}")
+                null
+            }
+            if (nativeAlbums != null) {
                 var total = 0
-                for (album in albums) {
+                for (album in nativeAlbums) {
                     total += album.images.size
                     emit(ScanEvent.AlbumFound(album))
                 }
                 emit(ScanEvent.ScanComplete(total))
                 return@flow
-            } else {
-                LinLogger.w("FileIndexer", "NativeScanner failed: ${nativeResult.exceptionOrNull()?.message}. Falling back to Kotlin BFS")
             }
         }
 
@@ -116,7 +121,8 @@ class FileIndexer(
             val subdirs = mutableListOf<Path>()
 
             try {
-                Files.list(dir).forEach { entry ->
+                Files.list(dir).use { stream ->
+                    stream.forEach { entry ->
                     if (Files.isDirectory(entry)) {
                         val en = entry.fileName.toString().lowercase()
                         if (!en.startsWith(".") && en != "lost+found" && en != "android" && en != "music" && en != "movies" && en != "documents") {
@@ -138,6 +144,7 @@ class FileIndexer(
                                 )
                             } catch (_: Exception) {}
                         }
+                    }
                     }
                 }
             } catch (error: Exception) {

@@ -59,8 +59,11 @@ object LinLogger {
             if (enabled == fileLoggingEnabled) return
             if (enabled) {
                 try {
-                    val projectRoot = findProjectRoot() ?: Paths.get(System.getProperty("user.dir"))
-                    val logDir = projectRoot.resolve("logs")
+                    val homeCache = System.getenv("XDG_CACHE_HOME")
+                        ?.let { runCatching { Paths.get(it) }.getOrNull() }
+                        ?.takeIf { it.isAbsolute }
+                        ?: Paths.get(System.getProperty("user.home"), ".cache")
+                    val logDir = homeCache.resolve("lingallery").resolve("logs")
                     Files.createDirectories(logDir)
                     val timestamp = DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss")
                         .withZone(ZoneId.systemDefault())

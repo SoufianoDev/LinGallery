@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -24,7 +23,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
@@ -160,46 +158,4 @@ internal fun CrashErrorDialog(
             }
         }
     }
-}
-@Composable
-internal fun NativeLibErrorDialog(
-    onReportIssue: () -> Unit,
-    onExit: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = {},
-        title = {
-            Text(
-                text = "Native Library Not Found",
-                fontWeight = FontWeight.ExtraBold
-            )
-        },
-        text = {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    text = "The Rust native library (lingallery_native) could not be loaded. This library is required for image processing and MTP device support.",
-                    fontSize = 13.sp
-                )
-                Text(
-                    text = "Please ensure the application is built correctly with the native module.",
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(top = 8.dp)
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = onReportIssue,
-                colors = ButtonDefaults.buttonColors(containerColor = DarkPalette.PRIMARY),
-                shape = RoundedCornerShape(20.dp)
-            ) { Text("Report Issue") }
-        },
-        dismissButton = {
-            Button(
-                onClick = onExit,
-                colors = ButtonDefaults.buttonColors(containerColor = DarkPalette.ERROR),
-                shape = RoundedCornerShape(20.dp)
-            ) { Text("Exit") }
-        }
-    )
 }

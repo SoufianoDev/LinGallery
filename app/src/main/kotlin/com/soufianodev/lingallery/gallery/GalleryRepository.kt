@@ -77,7 +77,8 @@ class GalleryRepository(
         if (!Files.isDirectory(dir)) return null
         val images = mutableListOf<ImageFile>()
         try {
-            Files.list(dir).forEach { path ->
+            Files.list(dir).use { stream ->
+                stream.forEach { path ->
                 if (!Files.isDirectory(path)) {
                     val name = path.fileName.toString()
                     val dot = name.lastIndexOf('.')
@@ -97,6 +98,7 @@ class GalleryRepository(
                             )
                         } catch (_: Exception) { }
                     }
+                }
                 }
             }
         } catch (_: Exception) { return null }
