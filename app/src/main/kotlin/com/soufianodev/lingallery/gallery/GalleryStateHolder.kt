@@ -6,6 +6,8 @@ import com.soufianodev.lingallery.gallery.data.FileEvent
 import com.soufianodev.lingallery.gallery.data.ScanEvent
 import com.soufianodev.lingallery.model.Album
 import com.soufianodev.lingallery.model.ImageFile
+import com.soufianodev.lingallery.native.LinLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -87,6 +89,7 @@ class GalleryStateHolder(
 
     fun init(scope: CoroutineScope) {
         scope.launch {
+            try {
             val cached = withContext(Dispatchers.IO) { repository.loadCachedState() }
             if (cached != null && cached.albums.isNotEmpty()) {
                 _uiState.value = cached
@@ -129,11 +132,18 @@ class GalleryStateHolder(
                         withContext(Dispatchers.IO) { repository.saveState(_uiState.value) }
                     }
                 }
+            }            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                LinLogger.e("GalleryStateHolder", "Progressive gallery scan failed; preserving current UI state", error)
+                updateState { it.copy(isScanning = false) }
+                _statusMessage.value = "Gallery scan could not finish. Existing files remain untouched."
             }
         }
 
         scope.launch {
-            repository.startWatcher(scope)
+            try {
+                repository.startWatcher(scope)
             repository.events.collect { event ->
                 when (event) {
                     is FileEvent.AlbumCreated -> {
@@ -172,6 +182,11 @@ class GalleryStateHolder(
                         updateState { if (fresh == null) it.removeAlbum(path) else it.addAlbum(fresh) }
                     }
                 }
+            }            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                LinLogger.e("GalleryStateHolder", "File watcher unavailable; gallery can continue without live updates", error)
+                _statusMessage.value = "Live folder updates are unavailable. The gallery can still be used."
             }
         }
     }

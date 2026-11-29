@@ -55,6 +55,30 @@ class GalleryIndexTest {
     }
 
     @Test
+    fun repairsAnExistingDatabaseWithMissingRequiredColumns() {
+        val directory = Files.createTempDirectory("lingallery-gallery-index-schema-test")
+        val database = directory.resolve("index.db")
+        Class.forName("org.sqlite.JDBC")
+        java.sql.DriverManager.getConnection("jdbc:sqlite:$database").use { connection ->
+            connection.createStatement().use { statement ->
+                statement.executeUpdate("CREATE TABLE albums (path TEXT PRIMARY KEY)")
+                statement.executeUpdate("CREATE TABLE images (path TEXT PRIMARY KEY)")
+            }
+        }
+        val index = GalleryIndex(database)
+        try {
+            assertNull(index.loadSnapshot())
+            index.saveState(GalleryUiState())
+            assertNull(index.loadSnapshot())
+        } finally {
+            index.close()
+            Files.deleteIfExists(database.resolveSibling("index.db-wal"))
+            Files.deleteIfExists(database.resolveSibling("index.db-shm"))
+            Files.deleteIfExists(database)
+            Files.deleteIfExists(directory)
+        }
+    }
+    @Test
     fun unavailableCacheDoesNotPreventGalleryStartupOrSaving() {
         val directory = Files.createTempDirectory("lingallery-gallery-index-unavailable-test")
         val blockingFile = directory.resolve("not-a-directory")

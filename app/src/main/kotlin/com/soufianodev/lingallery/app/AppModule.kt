@@ -27,7 +27,6 @@ import java.nio.file.Paths
 class AppModule(
     private val scope: CoroutineScope,
     val awtWindow: java.awt.Window,
-    val onNativeLibFailed: () -> Unit = {},
 ) {
     private val scanRoots: List<Path> = AppConst.DEFAULT_SCAN_ROOTS.map {
         Paths.get(it.replace("~", System.getProperty("user.home")))
@@ -76,15 +75,15 @@ class AppModule(
 
     fun init() {
         LinLogger.init(minLevel = LinLogger.Level.DEBUG, nativeMinLevel = LinLogger.Level.DEBUG)
+        val nativeAvailable = NativeLibLoader.load()
         galleryStateHolder.init(scope)
-        NativeLibLoader.load()
-        if (NativeLibLoader.isAvailable) {
+        if (nativeAvailable) {
             LinLogger.setFileLogging(true)
             MemoryManager.startMonitoring(scope)
             NativeMtpBridge.init()
             mtpProtocol.start()
         } else {
-            onNativeLibFailed()
+            LinLogger.w("AppModule", "Native library unavailable; continuing without native-only features")
         }
     }
 
