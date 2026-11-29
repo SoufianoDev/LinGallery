@@ -132,7 +132,8 @@ class GalleryStateHolder(
                         withContext(Dispatchers.IO) { repository.saveState(_uiState.value) }
                     }
                 }
-            }            } catch (cancelled: CancellationException) {
+            }
+            } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 LinLogger.e("GalleryStateHolder", "Progressive gallery scan failed; preserving current UI state", error)
@@ -182,7 +183,8 @@ class GalleryStateHolder(
                         updateState { if (fresh == null) it.removeAlbum(path) else it.addAlbum(fresh) }
                     }
                 }
-            }            } catch (cancelled: CancellationException) {
+            }
+            } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 LinLogger.e("GalleryStateHolder", "File watcher unavailable; gallery can continue without live updates", error)

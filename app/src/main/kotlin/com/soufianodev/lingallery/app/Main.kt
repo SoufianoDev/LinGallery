@@ -130,7 +130,7 @@ internal fun CrashErrorDialog(
     onExit: () -> Unit
 ) {
     Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(modifier = Modifier.size(width = 420.dp, height = 340.dp), shape = RoundedCornerShape(20.dp)) {
+        Surface(modifier = Modifier.size(width = 380.dp, height = 380.dp), shape = RoundedCornerShape(20.dp)) {
             Column(modifier = Modifier.fillMaxSize().padding(24.dp)) {
                 Text("Application Error", fontWeight = FontWeight.ExtraBold, fontSize = 20.sp)
                 Spacer(modifier = Modifier.height(14.dp))

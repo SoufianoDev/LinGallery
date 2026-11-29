@@ -78,10 +78,16 @@ class AppModule(
         val nativeAvailable = NativeLibLoader.load()
         galleryStateHolder.init(scope)
         if (nativeAvailable) {
-            LinLogger.setFileLogging(true)
-            MemoryManager.startMonitoring(scope)
-            NativeMtpBridge.init()
-            mtpProtocol.start()
+            try {
+                LinLogger.setFileLogging(true)
+                MemoryManager.startMonitoring(scope)
+                NativeMtpBridge.init()
+                mtpProtocol.start()
+            } catch (error: LinkageError) {
+                LinLogger.e("AppModule", "A native entry point is unavailable; continuing without native device services", error)
+            } catch (error: Exception) {
+                LinLogger.e("AppModule", "Native services could not start; gallery browsing remains available", error)
+            }
         } else {
             LinLogger.w("AppModule", "Native library unavailable; continuing without native-only features")
         }

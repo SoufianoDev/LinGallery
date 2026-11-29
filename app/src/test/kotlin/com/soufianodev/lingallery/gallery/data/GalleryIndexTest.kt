@@ -47,9 +47,7 @@ class GalleryIndexTest {
             }
         } finally {
             index.close()
-            Files.deleteIfExists(database.resolveSibling("index.db-wal"))
-            Files.deleteIfExists(database.resolveSibling("index.db-shm"))
-            Files.deleteIfExists(database)
+            Files.list(directory).use { stream -> stream.forEach { Files.deleteIfExists(it) } }
             Files.deleteIfExists(directory)
         }
     }

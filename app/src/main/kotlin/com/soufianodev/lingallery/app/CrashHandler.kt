@@ -47,12 +47,17 @@ object CrashHandler : Thread.UncaughtExceptionHandler {
     private val activeCrash = AtomicReference<CrashInfo?>(null)
     private val lastCrash = AtomicReference<CrashInfo?>(null)
     private val onCrash = AtomicReference<((CrashInfo) -> Unit)?>(null)
+    private val deliveredCrash = AtomicReference<CrashInfo?>(null)
     private val dialogPresented = AtomicBoolean(false)
     private val crashHandled = AtomicBoolean(false)
     private val lastUiHeartbeatNanos = AtomicLong(0L)
     @Volatile private var previousHandler: Thread.UncaughtExceptionHandler? = null
 
-    fun setOnCrashListener(listener: (CrashInfo) -> Unit) { onCrash.set(listener) }
+    fun setOnCrashListener(listener: (CrashInfo) -> Unit) {
+        onCrash.set(listener)
+        activeCrash.get()?.let(::dispatchCrash)
+    }
+
     fun consume(): CrashInfo? = lastCrash.getAndSet(null)
 
     fun markDialogPresented() {
@@ -69,6 +74,7 @@ object CrashHandler : Thread.UncaughtExceptionHandler {
         crashHandled.set(true)
         activeCrash.set(null)
         lastCrash.set(null)
+        deliveredCrash.set(null)
         dialogPresented.set(false)
         lastUiHeartbeatNanos.set(0L)
     }
@@ -90,18 +96,25 @@ object CrashHandler : Thread.UncaughtExceptionHandler {
         dialogPresented.set(false)
         lastUiHeartbeatNanos.set(0L)
         activeCrash.set(info)
-        try {
-            EventQueue.invokeLater {
-                try { onCrash.get()?.invoke(info) }
-                catch (uiError: Throwable) { uiError.printStackTrace(System.err) }
-            }
-        } catch (dispatchError: Exception) {
-            dispatchError.printStackTrace(System.err)
-        }
+        deliveredCrash.set(null)
+        dispatchCrash(info)
         startUiWatchdog(info)
         delegateToPreviousHandler(thread, throwable)
     }
 
+    private fun dispatchCrash(info: CrashInfo) {
+        val listener = onCrash.get() ?: return
+        if (!deliveredCrash.compareAndSet(null, info)) return
+        try {
+            EventQueue.invokeLater {
+                try { listener(info) }
+                catch (uiError: Throwable) { uiError.printStackTrace(System.err) }
+            }
+        } catch (dispatchError: Exception) {
+            deliveredCrash.compareAndSet(info, null)
+            dispatchError.printStackTrace(System.err)
+        }
+    }
     private fun delegateToPreviousHandler(thread: Thread, throwable: Throwable) {
         val delegate = previousHandler
         if (delegate != null && delegate !== this) {
@@ -115,8 +128,8 @@ object CrashHandler : Thread.UncaughtExceptionHandler {
     private fun startUiWatchdog(crash: CrashInfo) {
         Thread({
             val startedAt = System.nanoTime()
-            val firstDialogTimeout = TimeUnit.SECONDS.toNanos(8)
-            val heartbeatTimeout = TimeUnit.SECONDS.toNanos(5)
+            val firstDialogTimeout = TimeUnit.SECONDS.toNanos(10)
+            val heartbeatTimeout = TimeUnit.SECONDS.toNanos(10)
             while (!crashHandled.get() && activeCrash.get() === crash) {
                 val now = System.nanoTime()
                 val presented = dialogPresented.get()
