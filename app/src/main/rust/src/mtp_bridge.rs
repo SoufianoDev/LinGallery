@@ -36,7 +36,7 @@ const MTP_ROOT_ENUMERATION_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn is_timeout_error_message(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
-    message.contains("timeout") || message.contains("timed out") || message.contains("etimedout")
+    message.contains("timeout") || message.contains("timed out") || message.contains("timed_out") || message.contains("etimedout")
 }
 const ROOT_INO: u64 = 1;
 const MAX_DEPTH: u32 = 10;
