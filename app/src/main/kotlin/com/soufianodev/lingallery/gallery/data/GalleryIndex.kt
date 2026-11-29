@@ -15,65 +15,77 @@ class GalleryIndex(private val dbPath: Path = defaultDbPath()) {
     private var connection: Connection? = null
 
     private fun conn(): Connection {
-        val c = connection
-        if (c != null && !c.isClosed) return c
+        val current = connection
+        if (current != null && !current.isClosed) return current
+        return try {
+            openConnection()
+        } catch (error: SQLException) {
+            if (!isDatabaseCorruption(error)) throw error
+            discardCorruptDatabase(error)
+            LinLogger.w("GalleryIndex", "Damaged gallery cache quarantined; creating a clean database")
+            openConnection()
+        }
+    }
+
+    private fun openConnection(): Connection {
         dbPath.toAbsolutePath().parent?.let { Files.createDirectories(it) }
         try {
             Class.forName("org.sqlite.JDBC", true, GalleryIndex::class.java.classLoader)
         } catch (e: ClassNotFoundException) {
-            throw SQLException(
-                "SQLite JDBC driver (org.xerial:sqlite-jdbc) is missing from the application runtime classpath",
-                e
-            )
+            throw SQLException("SQLite JDBC driver is missing from the application runtime classpath", e)
         }
-        val newConn = DriverManager.getConnection("jdbc:sqlite:${dbPath.toAbsolutePath()}")
+        val newConnection = DriverManager.getConnection("jdbc:sqlite:${dbPath.toAbsolutePath()}")
         try {
-            migrate(newConn)
+            migrate(newConnection)
+            validateDatabase(newConnection)
         } catch (error: Exception) {
-            try { newConn.close() } catch (_: Exception) {}
+            try { newConnection.close() } catch (_: Exception) {}
             throw error
         }
-        connection = newConn
-        return newConn
+        connection = newConnection
+        return newConnection
     }
 
     private fun migrate(c: Connection) {
-        c.createStatement().executeUpdate(
-            """CREATE TABLE IF NOT EXISTS albums (
-                path TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                scanned_at INTEGER NOT NULL,
-                sort_order INTEGER NOT NULL DEFAULT 0
-            )"""
-        )
-        c.createStatement().executeUpdate(
-            """CREATE TABLE IF NOT EXISTS images (
-                path TEXT PRIMARY KEY,
-                album_path TEXT NOT NULL REFERENCES albums(path),
-                name TEXT NOT NULL,
-                extension TEXT NOT NULL,
-                size INTEGER NOT NULL,
-                last_modified INTEGER NOT NULL
-            )"""
-        )
-        c.createStatement().executeUpdate(
-            """CREATE TABLE IF NOT EXISTS metadata (
-                image_path TEXT PRIMARY KEY REFERENCES images(path),
-                exif_json TEXT,
-                cached_at INTEGER NOT NULL
-            )"""
-        )
-        c.createStatement().executeUpdate(
-            """CREATE TABLE IF NOT EXISTS index_meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            )"""
-        )
-        try {
-            c.createStatement().executeUpdate("ALTER TABLE albums ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
-        } catch (_: Exception) {}
+        c.createStatement().use { it.executeUpdate("""CREATE TABLE IF NOT EXISTS albums (path TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', scanned_at INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0)""") }
+        c.createStatement().use { it.executeUpdate("""CREATE TABLE IF NOT EXISTS images (path TEXT PRIMARY KEY, album_path TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', extension TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0, last_modified INTEGER NOT NULL DEFAULT 0)""") }
+        c.createStatement().use { it.executeUpdate("""CREATE TABLE IF NOT EXISTS metadata (image_path TEXT PRIMARY KEY, exif_json TEXT, cached_at INTEGER NOT NULL DEFAULT 0)""") }
+        c.createStatement().use { it.executeUpdate("""CREATE TABLE IF NOT EXISTS index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')""") }
+        // CREATE TABLE IF NOT EXISTS cannot repair an incomplete table from an interrupted migration.
+        ensureColumn(c, "albums", "path", "TEXT NOT NULL DEFAULT ''")
+        ensureColumn(c, "albums", "name", "TEXT NOT NULL DEFAULT ''")
+        ensureColumn(c, "albums", "scanned_at", "INTEGER NOT NULL DEFAULT 0")
+        ensureColumn(c, "albums", "sort_order", "INTEGER NOT NULL DEFAULT 0")
+        ensureColumn(c, "images", "path", "TEXT NOT NULL DEFAULT ''")
+        ensureColumn(c, "images", "album_path", "TEXT NOT NULL DEFAULT ''")
+        ensureColumn(c, "images", "name", "TEXT NOT NULL DEFAULT ''")
+        ensureColumn(c, "images", "extension", "TEXT NOT NULL DEFAULT ''")
+        ensureColumn(c, "images", "size", "INTEGER NOT NULL DEFAULT 0")
+        ensureColumn(c, "images", "last_modified", "INTEGER NOT NULL DEFAULT 0")
+        ensureColumn(c, "metadata", "image_path", "TEXT NOT NULL DEFAULT ''")
+        ensureColumn(c, "metadata", "exif_json", "TEXT")
+        ensureColumn(c, "metadata", "cached_at", "INTEGER NOT NULL DEFAULT 0")
+        ensureColumn(c, "index_meta", "key", "TEXT NOT NULL DEFAULT ''")
+        ensureColumn(c, "index_meta", "value", "TEXT NOT NULL DEFAULT ''")
     }
 
+    private fun ensureColumn(c: Connection, table: String, column: String, declaration: String) {
+        val exists = c.createStatement().use { statement ->
+            statement.executeQuery("PRAGMA table_info($table)").use { rows ->
+                var found = false
+                while (rows.next()) if (rows.getString("name") == column) found = true
+                found
+            }
+        }
+        if (!exists) c.createStatement().use { it.executeUpdate("ALTER TABLE $table ADD COLUMN $column $declaration") }
+    }
+
+    private fun validateDatabase(c: Connection) {
+        val result = c.createStatement().use { statement ->
+            statement.executeQuery("PRAGMA quick_check(1)").use { rows -> if (rows.next()) rows.getString(1) else "no result" }
+        }
+        if (!result.equals("ok", ignoreCase = true)) throw SQLException("SQLite integrity check failed: $result", null, 11)
+    }
     fun loadSnapshot(): GalleryUiState? = try {
         loadSnapshotFromConnection(conn())
     } catch (error: SQLException) {
@@ -166,10 +178,15 @@ class GalleryIndex(private val dbPath: Path = defaultDbPath()) {
             imageStmt.close()
             c.commit()
         } catch (e: Exception) {
-            c.rollback()
+            try { c.rollback() } catch (_: Exception) {}
+            if (e is SQLException && isDatabaseCorruption(e)) {
+                discardCorruptDatabase(e)
+                saveState(state)
+                return
+            }
             throw e
         } finally {
-            c.autoCommit = true
+            try { if (!c.isClosed) c.autoCommit = true } catch (_: Exception) {}
         }
     }
 
@@ -260,12 +277,11 @@ class GalleryIndex(private val dbPath: Path = defaultDbPath()) {
             val current = pending.removeFirst()
             if (!visited.add(current)) continue
             if (current is SQLException) {
-                val baseCode = current.errorCode and 0xFF
+                val code = current.errorCode and 0xFF
                 val message = current.message.orEmpty().lowercase()
-                if (baseCode == 11 || baseCode == 26 ||
-                    "database disk image is malformed" in message ||
-                    "file is not a database" in message
-                ) return true
+                if (code == 11 || code == 26 || "database disk image is malformed" in message ||
+                    "file is not a database" in message || "malformed database schema" in message ||
+                    "integrity check failed" in message) return true
                 current.nextException?.let(pending::add)
             }
             current.cause?.let(pending::add)
@@ -273,29 +289,27 @@ class GalleryIndex(private val dbPath: Path = defaultDbPath()) {
         return false
     }
 
+    /** Preserve the damaged application cache for diagnostics before rebuilding it. */
     private fun discardCorruptDatabase(error: SQLException) {
         close()
-        val paths = listOf(
-            dbPath,
-            dbPath.resolveSibling(dbPath.fileName.toString() + "-wal"),
-            dbPath.resolveSibling(dbPath.fileName.toString() + "-shm"),
-        )
+        val parent = dbPath.toAbsolutePath().parent ?: throw SQLException("Cannot determine gallery cache directory", error)
+        Files.createDirectories(parent)
+        val suffix = ".corrupt-${System.currentTimeMillis()}"
+        val files = listOf(dbPath, dbPath.resolveSibling(dbPath.fileName.toString() + "-wal"), dbPath.resolveSibling(dbPath.fileName.toString() + "-shm"))
         try {
-            paths.forEach { Files.deleteIfExists(it) }
-            LinLogger.w(
-                "GalleryIndex",
-                "Discarded corrupted gallery cache at $dbPath; the gallery will rebuild it from source files"
-            )
-        } catch (deleteError: Exception) {
-            LinLogger.e(
-                "GalleryIndex",
-                "Could not remove corrupted gallery cache at $dbPath: ${deleteError.message}",
-                deleteError
-            )
+            for (source in files) {
+                if (!Files.exists(source)) continue
+                val destination = source.resolveSibling(source.fileName.toString() + suffix)
+                try { Files.move(source, destination, java.nio.file.StandardCopyOption.ATOMIC_MOVE) }
+                catch (_: java.nio.file.AtomicMoveNotSupportedException) { Files.move(source, destination) }
+            }
+            LinLogger.w("GalleryIndex", "Quarantined corrupted cache at $dbPath; rebuilding from source files")
+        } catch (moveError: Exception) {
+            LinLogger.e("GalleryIndex", "Could not quarantine corrupted cache at $dbPath: ${moveError.message}", moveError)
             LinLogger.e("GalleryIndex", "Original SQLite corruption: ${error.message}")
+            throw SQLException("Could not replace corrupted gallery cache at $dbPath", moveError)
         }
     }
-
     fun close() {
         try { connection?.close() } catch (_: Exception) {}
         connection = null
