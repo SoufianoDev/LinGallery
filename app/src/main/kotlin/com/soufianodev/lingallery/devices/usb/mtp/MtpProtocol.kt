@@ -562,6 +562,8 @@ class MtpProtocol(
         val manufacturer = state?.manufacturer ?: ""
         val model = state?.model ?: ""
 
+        // Clear the previous issue before retrying so the same failure can be emitted again.
+        _pendingUserActions.update { it - deviceId }
         suppressedSerials.remove(deviceId)
         serialJobs[deviceId]?.cancel()
         serialJobs[deviceId] = scope.launch {
