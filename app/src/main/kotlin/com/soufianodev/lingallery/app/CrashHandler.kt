@@ -1,5 +1,11 @@
 package com.soufianodev.lingallery.app
 
+import java.awt.EventQueue
+import java.io.PrintWriter
+import java.io.StringWriter
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 data class CrashInfo(
@@ -9,8 +15,8 @@ data class CrashInfo(
     val appVersion: String
 ) {
     fun toIssueBody(): String {
-        val sw = java.io.StringWriter()
-        val pw = java.io.PrintWriter(sw)
+        val sw = StringWriter()
+        val pw = PrintWriter(sw)
         throwable.printStackTrace(pw)
         val trace = sw.toString().lines().take(50).joinToString("\n")
         return buildString {
@@ -32,59 +38,109 @@ data class CrashInfo(
     }
 }
 
+/** Compose is primary. If its event loop cannot present/respond to the dialog,
+ * SIGABRT hands the failure to whatever Linux crash reporter is installed.
+ * Linux has no portable API to force GNOME/KDE/Apport/ABRT to show a dialog.
+ */
 object CrashHandler : Thread.UncaughtExceptionHandler {
-    private val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+    private val installed = AtomicBoolean(false)
+    private val activeCrash = AtomicReference<CrashInfo?>(null)
     private val lastCrash = AtomicReference<CrashInfo?>(null)
-    private var onCrash: ((CrashInfo) -> Unit)? = null
+    private val onCrash = AtomicReference<((CrashInfo) -> Unit)?>(null)
+    private val dialogPresented = AtomicBoolean(false)
+    private val crashHandled = AtomicBoolean(false)
+    private val lastUiHeartbeatNanos = AtomicLong(0L)
+    @Volatile private var previousHandler: Thread.UncaughtExceptionHandler? = null
 
-    fun setOnCrashListener(listener: (CrashInfo) -> Unit) {
-        onCrash = listener
-    }
-
+    fun setOnCrashListener(listener: (CrashInfo) -> Unit) { onCrash.set(listener) }
     fun consume(): CrashInfo? = lastCrash.getAndSet(null)
 
+    fun markDialogPresented() {
+        if (activeCrash.get() == null) return
+        dialogPresented.set(true)
+        reportUiHeartbeat()
+    }
+
+    fun reportUiHeartbeat() {
+        if (dialogPresented.get() && !crashHandled.get()) lastUiHeartbeatNanos.set(System.nanoTime())
+    }
+
+    fun markCrashHandled() {
+        crashHandled.set(true)
+        activeCrash.set(null)
+        lastCrash.set(null)
+        dialogPresented.set(false)
+        lastUiHeartbeatNanos.set(0L)
+    }
+
     fun install() {
+        if (!installed.compareAndSet(false, true)) return
+        previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler(this)
     }
 
     override fun uncaughtException(thread: Thread, throwable: Throwable) {
         val info = CrashInfo(throwable, thread, System.currentTimeMillis(), AppConst.APP_VERSION)
         lastCrash.set(info)
-
-        java.awt.EventQueue.invokeLater { onCrash?.invoke(info) }
-
-        Thread {
-            Thread.sleep(500)
-            if (lastCrash.getAndSet(null) != null) {
-                showFallbackDialog(info)
+        if (throwable is VirtualMachineError || throwable is ThreadDeath) {
+            delegateToPreviousHandler(thread, throwable)
+            return
+        }
+        crashHandled.set(false)
+        dialogPresented.set(false)
+        lastUiHeartbeatNanos.set(0L)
+        activeCrash.set(info)
+        try {
+            EventQueue.invokeLater {
+                try { onCrash.get()?.invoke(info) }
+                catch (uiError: Throwable) { uiError.printStackTrace(System.err) }
             }
-        }.apply { isDaemon = true }.start()
-
-        previousHandler?.uncaughtException(thread, throwable)
+        } catch (dispatchError: Exception) {
+            dispatchError.printStackTrace(System.err)
+        }
+        startUiWatchdog(info)
+        delegateToPreviousHandler(thread, throwable)
     }
 
-    private fun showFallbackDialog(crash: CrashInfo) {
-        java.awt.EventQueue.invokeLater {
-            val message = buildString {
-                appendLine("An unexpected error occurred.")
-                appendLine()
-                appendLine("Thread: ${crash.thread.name}")
-                appendLine("Exception: ${crash.throwable::class.simpleName}")
-                appendLine("Message: ${crash.throwable.message}")
-                appendLine()
-                appendLine("Would you like to report this issue on GitHub?")
+    private fun delegateToPreviousHandler(thread: Thread, throwable: Throwable) {
+        val delegate = previousHandler
+        if (delegate != null && delegate !== this) {
+            try { delegate.uncaughtException(thread, throwable) }
+            catch (handlerError: Throwable) { handlerError.printStackTrace(System.err) }
+        } else {
+            throwable.printStackTrace(System.err)
+        }
+    }
+
+    private fun startUiWatchdog(crash: CrashInfo) {
+        Thread({
+            val startedAt = System.nanoTime()
+            val firstDialogTimeout = TimeUnit.SECONDS.toNanos(8)
+            val heartbeatTimeout = TimeUnit.SECONDS.toNanos(5)
+            while (!crashHandled.get() && activeCrash.get() === crash) {
+                val now = System.nanoTime()
+                val presented = dialogPresented.get()
+                val responsive = presented && now - lastUiHeartbeatNanos.get() <= heartbeatTimeout
+                if ((!presented && now - startedAt >= firstDialogTimeout) || (presented && !responsive)) {
+                    triggerSystemCrashReporter()
+                    return@Thread
+                }
+                try { Thread.sleep(250) } catch (_: InterruptedException) { return@Thread }
             }
-            val opts = arrayOf("Report Issue", "Exit")
-            val choice = javax.swing.JOptionPane.showOptionDialog(
-                null, message, "LinGallery - Application Error",
-                javax.swing.JOptionPane.YES_NO_OPTION,
-                javax.swing.JOptionPane.ERROR_MESSAGE,
-                null, opts, opts[0]
-            )
-            if (choice == 0) {
-                IssueReporter.open("App Crash", crash.toIssueBody())
-            }
-            kotlin.system.exitProcess(1)
+        }, "LinGallery-Crash-UI-Watchdog").apply { isDaemon = true; start() }
+    }
+
+    private fun triggerSystemCrashReporter() {
+        if (!System.getProperty("os.name", "").lowercase().contains("linux")) {
+            Runtime.getRuntime().halt(1)
+            return
+        }
+        val pid = ProcessHandle.current().pid()
+        try {
+            // Real SIGABRT: installed Apport/ABRT/systemd-coredump handlers may capture it.
+            ProcessBuilder("/bin/sh", "-c", "kill -ABRT $pid").redirectErrorStream(true).start()
+        } catch (_: Exception) {
+            Runtime.getRuntime().halt(134)
         }
     }
 }

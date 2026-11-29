@@ -1,17 +1,23 @@
 package com.soufianodev.lingallery.app
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -23,6 +29,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
@@ -36,10 +44,13 @@ import io.github.vinceglb.filekit.FileKit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.cancel
 import kotlin.system.exitProcess
 
 fun main() = application {
+    // Install before library and UI initialization so early startup errors are covered.
+    CrashHandler.install()
     FileKit.init(appId = "com.soufianodev.lingallery")
     System.setProperty("jdk.nio.file.WatchService.maxEventsPerPoll", "16384")
 
@@ -51,12 +62,10 @@ fun main() = application {
 
     val appScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.Default) }
     val windowState = rememberWindowState(width = 1400.dp, height = 900.dp)
-    val showNativeLibError = remember { mutableStateOf(false) }
     var crashInfo by remember { mutableStateOf<CrashInfo?>(null) }
 
     SideEffect {
         CrashHandler.setOnCrashListener { info -> crashInfo = info }
-        CrashHandler.install()
     }
 
     Window(
@@ -76,34 +85,34 @@ fun main() = application {
         }
 
         val module = remember {
-            AppModule(appScope, window, onNativeLibFailed = {
-                showNativeLibError.value = true
-            }).also { it.init() }
+            AppModule(appScope, window).also { it.init() }
+        }
+        LaunchedEffect(crashInfo) {
+            if (crashInfo != null) {
+                CrashHandler.markDialogPresented()
+                while (true) {
+                    CrashHandler.reportUiHeartbeat()
+                    delay(750L)
+                }
+            } else {
+                CrashHandler.markCrashHandled()
+            }
         }
         LinGalleryTheme(darkTheme = true) {
             when {
                 crashInfo != null -> CrashErrorDialog(
                     crash = crashInfo!!,
                     onReportIssue = {
-                        IssueReporter.open("App Crash", crashInfo!!.toIssueBody())
+                        val info = crashInfo
+                        CrashHandler.markCrashHandled()
+                        if (info != null) runCatching { IssueReporter.open("App Crash", info.toIssueBody()) }
                         crashInfo = null
                     },
-                    onExit = { exitApplication() }
-                )
-                showNativeLibError.value -> NativeLibErrorDialog(
-                    onReportIssue = {
-                        IssueReporter.open(
-                            "Native Library Not Found",
-                            buildString {
-                                appendLine("The app could not load the native library lingallery_native.")
-                                appendLine()
-                                appendLine("App version: ${AppConst.APP_VERSION}")
-                                appendLine("OS: ${System.getProperty("os.name")} ${System.getProperty("os.version")}")
-                                appendLine("java.library.path: ${System.getProperty("java.library.path")}")
-                            }
-                        )
-                    },
-                    onExit = { exitApplication() }
+                    onExit = {
+                        CrashHandler.markCrashHandled()
+                        exitApplication()
+                        exitProcess(1)
+                    }
                 )
                 else -> App(module)
             }
@@ -120,51 +129,38 @@ internal fun CrashErrorDialog(
     onReportIssue: () -> Unit,
     onExit: () -> Unit
 ) {
-    AlertDialog(
-        onDismissRequest = {},
-        title = {
-            Text(
-                text = "Application Error",
-                fontWeight = FontWeight.ExtraBold
-            )
-        },
-        text = {
-            Column(modifier = Modifier.fillMaxWidth()) {
+    Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(modifier = Modifier.size(width = 420.dp, height = 340.dp), shape = RoundedCornerShape(20.dp)) {
+            Column(modifier = Modifier.fillMaxSize().padding(24.dp)) {
+                Text("Application Error", fontWeight = FontWeight.ExtraBold, fontSize = 20.sp)
+                Spacer(modifier = Modifier.height(14.dp))
+                Text("An unexpected error occurred. LinGallery could not continue this operation.", fontSize = 13.sp)
+                Spacer(modifier = Modifier.height(12.dp))
                 Text(
-                    text = "An unexpected error occurred.",
-                    fontSize = 13.sp
+                    text = "${crash.throwable::class.simpleName}: ${crash.throwable.message ?: "No additional details"}",
+                    fontSize = 12.sp,
+                    color = DarkPalette.ERROR,
+                    maxLines = 4
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "${crash.throwable::class.simpleName}: ${crash.throwable.message}",
-                    fontSize = 12.sp,
-                    color = DarkPalette.ERROR
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
                     text = "App version: ${crash.appVersion}",
                     fontSize = 11.sp,
-                    color = Color.Gray
+                    color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Spacer(modifier = Modifier.weight(1f))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = onReportIssue, modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = DarkPalette.PRIMARY),
+                        shape = RoundedCornerShape(12.dp)) { Text("Report Issue") }
+                    Button(onClick = onExit, modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = DarkPalette.ERROR),
+                        shape = RoundedCornerShape(12.dp)) { Text("Exit App") }
+                }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = onReportIssue,
-                colors = ButtonDefaults.buttonColors(containerColor = DarkPalette.PRIMARY),
-                shape = RoundedCornerShape(20.dp)
-            ) { Text("Report Issue") }
-        },
-        dismissButton = {
-            Button(
-                onClick = onExit,
-                colors = ButtonDefaults.buttonColors(containerColor = DarkPalette.ERROR),
-                shape = RoundedCornerShape(20.dp)
-            ) { Text("Exit App") }
         }
-    )
+    }
 }
-
 @Composable
 internal fun NativeLibErrorDialog(
     onReportIssue: () -> Unit,
