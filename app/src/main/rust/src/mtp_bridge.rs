@@ -1167,6 +1167,13 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
             }
         };
 
+        lin_log!(
+            crate::lin_logger::LEVEL_DEBUG,
+            "mtp_bridge",
+            "Enumerating GVFS MTP root for {} at '{}'",
+            serial,
+            provider.root_uri
+        );
         let cancellable = gio::Cancellable::new();
         let root_entries = match tokio::time::timeout(
             MTP_ROOT_ENUMERATION_TIMEOUT,
