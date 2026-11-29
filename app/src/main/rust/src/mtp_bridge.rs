@@ -29,8 +29,15 @@ pub const MTP_ERR_ANDROID_NO_STORAGE: jint = 4;
 pub const MTP_ERR_GENERIC: jint = -1;
 pub const MTP_ERR_SAMSUNG_RESTRICTED: jint = 5;
 pub const MTP_ERR_PROVIDER_UNAVAILABLE: jint = 6;
+pub const MTP_ERR_TIMEOUT: jint = 7;
 
 const TTL: Duration = Duration::from_secs(5);
+const MTP_ROOT_ENUMERATION_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn is_timeout_error_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("timeout") || message.contains("timed out") || message.contains("etimedout")
+}
 const ROOT_INO: u64 = 1;
 const MAX_DEPTH: u32 = 10;
 const PITS_WORKERS: usize = 2;
@@ -1111,7 +1118,11 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
                     serial,
                     error
                 );
-                MTP_ERR_PROVIDER_UNAVAILABLE
+                if is_timeout_error_message(&error.to_string()) {
+                    MTP_ERR_TIMEOUT
+                } else {
+                    MTP_ERR_PROVIDER_UNAVAILABLE
+                }
             }
         }
     })
@@ -1145,20 +1156,27 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
                     serial,
                     error
                 );
-                return MTP_ERR_PROVIDER_UNAVAILABLE;
+                return if is_timeout_error_message(&error.to_string()) {
+                    MTP_ERR_TIMEOUT
+                } else {
+                    MTP_ERR_PROVIDER_UNAVAILABLE
+                };
             }
         };
 
         let cancellable = gio::Cancellable::new();
-        let root_entries = match enumerate_directory(
-            &GvfsProvider,
-            provider.root_uri.clone(),
-            cancellable.clone(),
+        let root_entries = match tokio::time::timeout(
+            MTP_ROOT_ENUMERATION_TIMEOUT,
+            enumerate_directory(
+                &GvfsProvider,
+                provider.root_uri.clone(),
+                cancellable.clone(),
+            ),
         )
         .await
         {
-            Ok(entries) => entries,
-            Err(error) => {
+            Ok(Ok(entries)) => entries,
+            Ok(Err(error)) => {
                 lin_log!(
                     crate::lin_logger::LEVEL_ERROR,
                     "mtp_bridge",
@@ -1168,9 +1186,22 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
                 );
                 return if error.to_lowercase().contains("permission") {
                     MTP_ERR_PERMISSION
+                } else if is_timeout_error_message(&error) {
+                    MTP_ERR_TIMEOUT
                 } else {
                     MTP_ERR_GENERIC
                 };
+            }
+            Err(_) => {
+                cancellable.cancel();
+                lin_log!(
+                    crate::lin_logger::LEVEL_ERROR,
+                    "mtp_bridge",
+                    "GVFS storage enumeration timed out for {} after {} seconds",
+                    serial,
+                    MTP_ROOT_ENUMERATION_TIMEOUT.as_secs()
+                );
+                return MTP_ERR_TIMEOUT;
             }
         };
         let storages: Vec<StorageRoot> = root_entries
@@ -1526,6 +1557,12 @@ pub fn notify_device_error(env: &mut JNIEnv, serial: &str, message: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn timeout_errors_are_classified_without_misclassifying_other_failures() {
+        assert!(super::is_timeout_error_message("Operation timed out"));
+        assert!(super::is_timeout_error_message("G_IO_ERROR_TIMED_OUT"));
+        assert!(!super::is_timeout_error_message("No active GVFS MTP mount"));
+    }
     use super::*;
 
     #[test]

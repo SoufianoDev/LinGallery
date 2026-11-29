@@ -15,6 +15,7 @@ object NativeMtpBridge {
     }
 
     private val _deviceInfos = ConcurrentHashMap<String, DeviceInfo>()
+    private val suppressedAutomaticDetections = ConcurrentHashMap.newKeySet<String>()
     private val _accumulatedImages = ConcurrentHashMap<String, MutableList<ImageFile>>()
     private val accumulatedImagesLock = Any()
 
@@ -39,6 +40,14 @@ object NativeMtpBridge {
 
     fun init() {
         if (NativeLibLoader.isAvailable) nativeInit()
+    }
+
+    fun suppressAutomaticDetection(serial: String) {
+        suppressedAutomaticDetections.add(serial)
+    }
+
+    fun allowAutomaticDetection(serial: String) {
+        suppressedAutomaticDetections.remove(serial)
     }
 
     fun listDevices(): String = if (NativeLibLoader.isAvailable) nativeListDevices() else "[]"
@@ -164,6 +173,10 @@ object NativeMtpBridge {
     @JvmStatic
     fun onDeviceConnected(json: String) {
         val device = parseSingleDeviceJson(json) ?: return
+        if (device.serial in suppressedAutomaticDetections) {
+            LinLogger.d("NativeMtpBridge", "Ignoring repeated detection for ${device.serial} while waiting for user action")
+            return
+        }
         LinLogger.i("NativeMtpBridge", "Device connected: ${device.serial}")
 
         // Clean up any stale state for this serial before overwriting
@@ -199,6 +212,7 @@ object NativeMtpBridge {
         } else {
             serialOrJson
         }
+        suppressedAutomaticDetections.remove(serial)
         _accumulatedImages.remove(serial)
         val info = _deviceInfos.remove(serial)
         LinLogger.i("NativeMtpBridge", "Device disconnected: $serial")

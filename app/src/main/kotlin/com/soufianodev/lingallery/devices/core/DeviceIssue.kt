@@ -4,6 +4,7 @@ sealed interface DeviceIssue {
     data object PermissionRequired : DeviceIssue
     data object DeviceLocked : DeviceIssue
     data object StorageUnavailable : DeviceIssue
+    data object ProviderUnavailable : DeviceIssue
     data object AuthenticationRequired : DeviceIssue
     data object PairingRequired : DeviceIssue
     data object UnsupportedProtocol : DeviceIssue

@@ -53,6 +53,7 @@ class MtpProtocol(
         private const val MTP_ERR_ANDROID_NO_STORAGE = 4
         private const val MTP_ERR_SAMSUNG_RESTRICTED = 5
         private const val MTP_ERR_PROVIDER_UNAVAILABLE = 6
+        private const val MTP_ERR_TIMEOUT = 7
     }
 
     private val _deviceStates = MutableStateFlow<Map<String, DeviceState>>(emptyMap())
@@ -96,6 +97,7 @@ class MtpProtocol(
         serialJobs.values.forEach { it.cancel() }
         serialJobs.clear()
         mountingSerials.clear()
+        suppressedSerials.forEach { NativeMtpBridge.allowAutomaticDetection(it) }
         suppressedSerials.clear()
         NativeMtpBridge.setBufferedMode(false)
         LinLogger.endBufferedMode()
@@ -110,7 +112,7 @@ class MtpProtocol(
         when (event) {
             is MtpEvent.DeviceDetected -> {
                 if (event.serial in suppressedSerials) {
-                    LinLogger.d("MtpProtocol", "DeviceDetected suppressed for $event.serial (cancel was pressed)")
+                    LinLogger.d("MtpProtocol", "DeviceDetected suppressed for ${event.serial} (waiting for user action)")
                     return
                 }
                 serialJobs.remove(event.serial)?.cancel()
@@ -367,7 +369,8 @@ class MtpProtocol(
                 MTP_ERR_PROVIDER_UNAVAILABLE -> {
                     val reason = "No active GVFS MTP session — open this device in your file manager first. LinGallery will not take ownership of the USB device."
                     LinLogger.w("MtpProtocol", "$name: $reason")
-                    recordIssue(serial, DeviceIssue.Unknown(code = MTP_ERR_PROVIDER_UNAVAILABLE))
+                    suppressAutomaticDetection(serial)
+                    recordIssue(serial, DeviceIssue.ProviderUnavailable)
                     _deviceStates.value = _deviceStates.value + (serial to MtpDeviceState.Error(
                         serial = serial, manufacturer = manufacturer, model = model, message = reason,
                     ))
@@ -377,7 +380,7 @@ class MtpProtocol(
                 MTP_ERR_PERMISSION -> {
                     val reason = "Permission denied — unlock your phone and accept the file access prompt"
                     LinLogger.w("MtpProtocol", "$name: probe → $reason")
-                    suppressedSerials.add(serial)
+                    suppressAutomaticDetection(serial)
                     recordIssue(serial, DeviceIssue.PermissionRequired)
                     _deviceStates.value = _deviceStates.value + (serial to MtpDeviceState.PermissionDenied(
                         serial = serial, manufacturer = manufacturer, model = model, friendlyName = "", reason = reason,
@@ -388,7 +391,7 @@ class MtpProtocol(
                 MTP_ERR_ANDROID_NO_STORAGE -> {
                     val reason = "Unlock your phone and accept the \"Allow access to device data?\" prompt"
                     LinLogger.w("MtpProtocol", "$name: probe → $reason")
-                    suppressedSerials.add(serial)
+                    suppressAutomaticDetection(serial)
                     recordIssue(serial, DeviceIssue.DeviceLocked)
                     _deviceStates.value = _deviceStates.value + (serial to MtpDeviceState.PermissionDenied(
                         serial = serial, manufacturer = manufacturer, model = model, friendlyName = "", reason = reason,
@@ -399,7 +402,19 @@ class MtpProtocol(
                 MTP_ERR_NO_STORAGE -> {
                     val reason = "No accessible storage — unlock your phone and accept the file access prompt"
                     LinLogger.w("MtpProtocol", "$name: probe → $reason")
+                    suppressAutomaticDetection(serial)
                     recordIssue(serial, DeviceIssue.StorageUnavailable)
+                    _deviceStates.value = _deviceStates.value + (serial to MtpDeviceState.Error(
+                        serial = serial, manufacturer = manufacturer, model = model, message = reason,
+                    ))
+                    removeActivity(serial)
+                    return null
+                }
+                MTP_ERR_TIMEOUT -> {
+                    val reason = "The GVFS MTP provider did not respond within 5 seconds"
+                    LinLogger.w("MtpProtocol", "$name: $reason")
+                    suppressAutomaticDetection(serial)
+                    recordIssue(serial, DeviceIssue.Timeout)
                     _deviceStates.value = _deviceStates.value + (serial to MtpDeviceState.Error(
                         serial = serial, manufacturer = manufacturer, model = model, message = reason,
                     ))
@@ -409,6 +424,7 @@ class MtpProtocol(
                 else -> {
                     val reason = "The shared GVFS MTP provider could not be queried"
                     LinLogger.e("MtpProtocol", "$name: $reason")
+                    suppressAutomaticDetection(serial)
                     recordIssue(serial, DeviceIssue.Unknown(code = probeResult))
                     _deviceStates.value = _deviceStates.value + (serial to MtpDeviceState.Error(
                         serial = serial, manufacturer = manufacturer, model = model, message = reason,
@@ -442,6 +458,7 @@ class MtpProtocol(
                     MTP_ERR_PROVIDER_UNAVAILABLE -> "No active GVFS MTP session — open this device in your file manager first. LinGallery will not take ownership of the USB device."
                     MTP_ERR_ANDROID_NO_STORAGE -> "Unlock your phone and accept the \"Allow access to device data?\" prompt"
                     MTP_ERR_NO_STORAGE         -> "No accessible storage — unlock your phone and accept the file access prompt"
+                    MTP_ERR_TIMEOUT            -> "The GVFS MTP storage enumeration timed out after 15 seconds"
                     MTP_ERR_MOUNT              -> "FUSE mount failed"
                     MTP_ERR_SAMSUNG_RESTRICTED -> "Samsung restricted MTP mode"
                     else                       -> "Mount failed (code $result)"
@@ -449,18 +466,45 @@ class MtpProtocol(
                 LinLogger.e("MtpProtocol", "$name: $reason")
                 when (result) {
                     MTP_ERR_PERMISSION -> {
+                        suppressAutomaticDetection(serial)
                         recordIssue(serial, DeviceIssue.PermissionRequired)
                         _deviceStates.value = _deviceStates.value + (serial to MtpDeviceState.PermissionDenied(
                             serial = serial, manufacturer = manufacturer, model = model, friendlyName = "", reason = reason,
                         ))
                     }
                     MTP_ERR_ANDROID_NO_STORAGE -> {
+                        suppressAutomaticDetection(serial)
                         recordIssue(serial, DeviceIssue.DeviceLocked)
                         _deviceStates.value = _deviceStates.value + (serial to MtpDeviceState.PermissionDenied(
                             serial = serial, manufacturer = manufacturer, model = model, friendlyName = "", reason = reason,
                         ))
                     }
+                    MTP_ERR_NO_STORAGE -> {
+                        suppressAutomaticDetection(serial)
+                        recordIssue(serial, DeviceIssue.StorageUnavailable)
+                        galleryStateHolder.setStatus("$name: $reason")
+                        _deviceStates.value = _deviceStates.value + (serial to MtpDeviceState.Error(
+                            serial = serial, manufacturer = manufacturer, model = model, message = reason,
+                        ))
+                    }
+                    MTP_ERR_PROVIDER_UNAVAILABLE -> {
+                        suppressAutomaticDetection(serial)
+                        recordIssue(serial, DeviceIssue.ProviderUnavailable)
+                        galleryStateHolder.setStatus("$name: $reason")
+                        _deviceStates.value = _deviceStates.value + (serial to MtpDeviceState.Error(
+                            serial = serial, manufacturer = manufacturer, model = model, message = reason,
+                        ))
+                    }
+                    MTP_ERR_TIMEOUT -> {
+                        suppressAutomaticDetection(serial)
+                        recordIssue(serial, DeviceIssue.Timeout)
+                        galleryStateHolder.setStatus("$name: $reason")
+                        _deviceStates.value = _deviceStates.value + (serial to MtpDeviceState.Error(
+                            serial = serial, manufacturer = manufacturer, model = model, message = reason,
+                        ))
+                    }
                     else -> {
+                        suppressAutomaticDetection(serial)
                         recordIssue(serial, DeviceIssue.Unknown(code = result))
                         galleryStateHolder.setStatus("$name: $reason")
                         _deviceStates.value = _deviceStates.value + (serial to MtpDeviceState.Error(
@@ -473,6 +517,8 @@ class MtpProtocol(
             }
 
             mountPaths[serial] = mountDir
+            suppressedSerials.remove(serial)
+            NativeMtpBridge.allowAutomaticDetection(serial)
             updateActivity(serial, DeviceActivity.Mounting(
                 deviceId = serial,
                 deviceName = name,
@@ -506,7 +552,7 @@ class MtpProtocol(
 
     override fun cancelConnection(deviceId: String) {
         LinLogger.i("MtpProtocol", "cancelConnection: $deviceId")
-        suppressedSerials.add(deviceId)
+        suppressAutomaticDetection(deviceId)
         serialJobs.remove(deviceId)?.cancel()
         mountingSerials.remove(deviceId)
     }
@@ -549,6 +595,7 @@ class MtpProtocol(
 
     private suspend fun handleDisconnect(serial: String) {
         suppressedSerials.remove(serial)
+        NativeMtpBridge.allowAutomaticDetection(serial)
         removeActivity(serial)
         _pendingUserActions.update { it - serial }
         _deviceDisconnected.tryEmit(serial)
@@ -587,6 +634,11 @@ class MtpProtocol(
         get() = mountPaths.keys.toSet()
 
     fun getMountPath(serial: String): Path? = mountPaths[serial]
+
+    private fun suppressAutomaticDetection(serial: String) {
+        suppressedSerials.add(serial)
+        NativeMtpBridge.suppressAutomaticDetection(serial)
+    }
 
     private fun recordIssue(deviceId: String, issue: DeviceIssue) {
         _pendingUserActions.value = _pendingUserActions.value + (deviceId to DeviceUserAction(
