@@ -7,6 +7,7 @@ import com.soufianodev.lingallery.devices.core.DeviceRepository
 import com.soufianodev.lingallery.devices.core.DeviceState
 import com.soufianodev.lingallery.devices.core.DeviceUiEffect
 import com.soufianodev.lingallery.devices.core.DeviceUserAction
+import com.soufianodev.lingallery.ui.icons.MobileBlock
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -45,9 +46,23 @@ class DeviceIssuePresenterTest {
         assertEquals("No Storage Available on Test Phone", display.title)
         assertTrue(display.message.contains("GVFS"))
         assertTrue(display.steps.size >= 4)
+        assertTrue(display.steps.any { it.contains("File Transfer (MTP)") })
+        assertEquals(MobileBlock, display.icon)
         assertEquals("Retry", display.primaryAction.label)
         assertEquals(DialogActionKind.RETRY, display.primaryAction.kind)
         assertEquals("Cancel", display.secondaryAction?.label)
+        assertEquals(DialogActionKind.CANCEL, display.secondaryAction?.kind)
+    }
+
+    @Test
+    fun providerUnavailableShowsPhoneIconAndFileManagerGuidance() {
+        val display = dialog(DeviceIssue.ProviderUnavailable)
+
+        assertEquals("Cannot Reach Test Phone", display.title)
+        assertTrue(display.message.contains("active GVFS MTP session"))
+        assertTrue(display.steps.any { it.contains("file manager") })
+        assertEquals(MobileBlock, display.icon)
+        assertEquals(DialogActionKind.RETRY, display.primaryAction.kind)
         assertEquals(DialogActionKind.CANCEL, display.secondaryAction?.kind)
     }
 
@@ -58,6 +73,7 @@ class DeviceIssuePresenterTest {
         assertEquals("Connection Timed Out: Test Phone", display.title)
         assertTrue(display.message.contains("connection deadline"))
         assertTrue(display.steps.size >= 4)
+        assertEquals(MobileBlock, display.icon)
         assertEquals(DialogActionKind.RETRY, display.primaryAction.kind)
         assertEquals(DialogActionKind.CANCEL, display.secondaryAction?.kind)
     }
