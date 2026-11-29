@@ -16,7 +16,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,7 +41,6 @@ import io.github.vinceglb.filekit.FileKit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.cancel
 import kotlin.system.exitProcess
 
@@ -85,17 +83,6 @@ fun main() = application {
         val module = remember {
             AppModule(appScope, window).also { it.init() }
         }
-        LaunchedEffect(crashInfo) {
-            if (crashInfo != null) {
-                CrashHandler.markDialogPresented()
-                while (true) {
-                    CrashHandler.reportUiHeartbeat()
-                    delay(750L)
-                }
-            } else {
-                CrashHandler.markCrashHandled()
-            }
-        }
         LinGalleryTheme(darkTheme = true) {
             when {
                 crashInfo != null -> CrashErrorDialog(
@@ -127,6 +114,7 @@ internal fun CrashErrorDialog(
     onReportIssue: () -> Unit,
     onExit: () -> Unit
 ) {
+    SideEffect { CrashHandler.markDialogPresented() }
     Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(modifier = Modifier.size(width = 380.dp, height = 380.dp), shape = RoundedCornerShape(20.dp)) {
             Column(modifier = Modifier.fillMaxSize().padding(24.dp)) {

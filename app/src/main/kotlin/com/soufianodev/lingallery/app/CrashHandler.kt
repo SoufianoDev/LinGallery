@@ -133,12 +133,24 @@ object CrashHandler : Thread.UncaughtExceptionHandler {
             while (!crashHandled.get() && activeCrash.get() === crash) {
                 val now = System.nanoTime()
                 val presented = dialogPresented.get()
-                val responsive = presented && now - lastUiHeartbeatNanos.get() <= heartbeatTimeout
-                if ((!presented && now - startedAt >= firstDialogTimeout) || (presented && !responsive)) {
+                if (!presented && now - startedAt >= firstDialogTimeout) {
                     triggerSystemCrashReporter()
                     return@Thread
                 }
-                try { Thread.sleep(250) } catch (_: InterruptedException) { return@Thread }
+                if (presented) {
+                    if (now - lastUiHeartbeatNanos.get() > heartbeatTimeout) {
+                        triggerSystemCrashReporter()
+                        return@Thread
+                    }
+                    // A real AWT event-queue round trip proves the UI event thread
+                    // can still process work; a coroutine heartbeat alone cannot.
+                    EventQueue.invokeLater {
+                        if (!crashHandled.get() && activeCrash.get() === crash) {
+                            reportUiHeartbeat()
+                        }
+                    }
+                }
+                try { Thread.sleep(500) } catch (_: InterruptedException) { return@Thread }
             }
         }, "LinGallery-Crash-UI-Watchdog").apply { isDaemon = true; start() }
     }
