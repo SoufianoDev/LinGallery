@@ -119,7 +119,9 @@ fn host_matches(candidates: &[String], host: &str) -> bool {
 
 fn root_uri_for_host(host: &str) -> String {
     let escaped_host = glib::uri_escape_string(host, Some(""), false);
-    format!("mtp://{escaped_host}")
+    // GVFS MTP uses the slash-terminated URI as the device root.
+    // Without it, the backend may receive an empty path instead of "/".
+    format!("mtp://{escaped_host}/")
 }
 
 async fn host_candidates(serial: &str) -> Result<Vec<String>> {
@@ -253,10 +255,18 @@ mod tests {
     }
 
     #[test]
-    fn gvfs_storage_uri_escapes_legacy_usb_host() {
+    fn gvfs_storage_uri_escapes_legacy_usb_host_and_targets_root() {
         assert_eq!(
             super::root_uri_for_host("[usb:001,007]"),
-            "mtp://%5Busb%3A001%2C007%5D"
+            "mtp://%5Busb%3A001%2C007%5D/"
+        );
+    }
+
+    #[test]
+    fn gvfs_storage_uri_targets_root_for_modern_usb_host() {
+        assert_eq!(
+            super::root_uri_for_host("SAMSUNG_SAMSUNG_Android_R58X408CGHD"),
+            "mtp://SAMSUNG_SAMSUNG_Android_R58X408CGHD/"
         );
     }
 
