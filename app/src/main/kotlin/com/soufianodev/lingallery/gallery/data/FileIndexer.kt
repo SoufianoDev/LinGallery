@@ -5,6 +5,7 @@ import com.soufianodev.lingallery.model.Album
 import com.soufianodev.lingallery.model.ImageFile
 import com.soufianodev.lingallery.native.LinLogger
 import com.soufianodev.lingallery.native.NativeScanner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -89,11 +90,15 @@ class FileIndexer(
 
         val dirQueue = LinkedList<Path>()
         for (root in roots) {
-            if (Files.exists(root)) {
-                if (currentAlbumPath != null && isParentOrSelf(root, currentAlbumPath)) {
-                    dirQueue.addFirst(currentAlbumPath)
+            try {
+                if (Files.exists(root)) {
+                    if (currentAlbumPath != null && isParentOrSelf(root, currentAlbumPath)) {
+                        dirQueue.addFirst(currentAlbumPath)
+                    }
+                    dirQueue.addLast(root)
                 }
-                dirQueue.addLast(root)
+            } catch (error: Exception) {
+                LinLogger.w("FileIndexer", "Skipping unavailable scan root $root: ${error.message}")
             }
         }
         val visited = mutableSetOf<Path>()
@@ -131,11 +136,14 @@ class FileIndexer(
                                         lastModified = mtime.toMillis()
                                     )
                                 )
-                            } catch (_: IOException) {}
+                            } catch (_: Exception) {}
                         }
                     }
                 }
-            } catch (_: IOException) {}
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                LinLogger.w("FileIndexer", "Skipping unreadable directory $dir: ${error.message}")
+            }
 
             scannedDirs++
 
@@ -224,7 +232,7 @@ class FileIndexer(
                                     lastModified = mtime.toMillis()
                                 )
                             )
-                        } catch (_: IOException) { }
+                        } catch (_: Exception) { }
                     }
                 }
             }

@@ -317,8 +317,12 @@ class GalleryIndex(private val dbPath: Path = defaultDbPath()) {
 
     companion object {
         fun defaultDbPath(): Path {
-            val home = System.getProperty("user.home")
-            return Path.of(home, ".cache", "lingallery", "index.db")
+            val home = Path.of(System.getProperty("user.home"))
+            val xdgCache = System.getenv("XDG_CACHE_HOME")
+                ?.let { runCatching { Path.of(it) }.getOrNull() }
+                ?.takeIf { it.isAbsolute }
+                ?: home.resolve(".cache")
+            return xdgCache.resolve("lingallery").resolve("index.db")
         }
     }
 }

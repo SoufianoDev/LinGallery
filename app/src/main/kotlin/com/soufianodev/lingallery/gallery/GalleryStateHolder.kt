@@ -8,6 +8,8 @@ import com.soufianodev.lingallery.model.Album
 import com.soufianodev.lingallery.model.ImageFile
 import com.soufianodev.lingallery.native.LinLogger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -90,105 +92,98 @@ class GalleryStateHolder(
     fun init(scope: CoroutineScope) {
         scope.launch {
             try {
-            val cached = withContext(Dispatchers.IO) { repository.loadCachedState() }
-            if (cached != null && cached.albums.isNotEmpty()) {
-                _uiState.value = cached
-                _statusMessage.value = Strings.Status.loadedCache(cached.albums.size)
-            } else {
-                updateState { it.copy(isScanning = true) }
-                _statusMessage.value = Strings.Status.scanning
-            }
+                val cached = withContext(Dispatchers.IO) { repository.loadCachedState() }
+                if (cached != null && cached.albums.isNotEmpty()) {
+                    _uiState.value = cached
+                    _statusMessage.value = Strings.Status.loadedCache(cached.albums.size)
+                } else {
+                    updateState { it.copy(isScanning = true) }
+                    _statusMessage.value = Strings.Status.scanning
+                }
 
-            val roots = AppConst.DEFAULT_SCAN_ROOTS.map {
-                Paths.get(it.replace("~", System.getProperty("user.home")))
-            }
+                val roots = AppConst.DEFAULT_SCAN_ROOTS.map {
+                    Paths.get(it.replace("~", System.getProperty("user.home")))
+                }
+                val priorityPath = _uiState.value.currentAlbum?.path
+                    ?: roots.firstOrNull { it.fileName.toString().contains("Pictures", ignoreCase = true) }
 
-            val priorityPath = _uiState.value.currentAlbum?.path
-                ?: roots.firstOrNull { it.fileName.toString().contains("Pictures", ignoreCase = true) }
-
-            repository.progressiveScan(roots, priorityPath).collect { event ->
-                when (event) {
-                    is ScanEvent.AlbumFound -> {
-                        updateState { it.addAlbum(event.album) }
-                    }
-                    is ScanEvent.ProgressUpdate -> {
-                        updateState {
-                            it.copy(
-                                scannedDirs = event.scannedDirs,
-                                totalImagesScanned = event.totalImages
-                            )
+                repository.progressiveScan(roots, priorityPath).collect { event ->
+                    when (event) {
+                        is ScanEvent.AlbumFound -> updateState { it.addAlbum(event.album) }
+                        is ScanEvent.ProgressUpdate -> {
+                            updateState { it.copy(scannedDirs = event.scannedDirs, totalImagesScanned = event.totalImages) }
+                            _statusMessage.value = Strings.Status.progress(event.scannedDirs, event.totalImages)
                         }
-                        _statusMessage.value = Strings.Status.progress(event.scannedDirs, event.totalImages)
-                    }
-                    is ScanEvent.ScanComplete -> {
-                        updateState {
-                            it.sortAlbums().pruneEmptyAlbums().copy(
-                                isScanning = false,
-                                totalImagesScanned = event.totalImages
-                            )
+                        is ScanEvent.ScanComplete -> {
+                            updateState {
+                                it.sortAlbums().pruneEmptyAlbums().copy(
+                                    isScanning = false,
+                                    totalImagesScanned = event.totalImages
+                                )
+                            }
+                            val current = _uiState.value
+                            _statusMessage.value = Strings.Status.summary(current.albums.size, event.totalImages)
+                            withContext(Dispatchers.IO) { repository.saveState(_uiState.value) }
                         }
-                        val s = _uiState.value
-                        _statusMessage.value = Strings.Status.summary(s.albums.size, event.totalImages)
-                        withContext(Dispatchers.IO) { repository.saveState(_uiState.value) }
                     }
                 }
-            }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                LinLogger.e("GalleryStateHolder", "Progressive gallery scan failed; preserving current UI state", error)
+                LinLogger.e("GalleryStateHolder", "Progressive scan failed; preserving the current gallery state", error)
                 updateState { it.copy(isScanning = false) }
                 _statusMessage.value = "Gallery scan could not finish. Existing files remain untouched."
             }
         }
 
         scope.launch {
-            try {
-                repository.startWatcher(scope)
-            repository.events.collect { event ->
-                when (event) {
-                    is FileEvent.AlbumCreated -> {
-                        val album = withContext(Dispatchers.IO) { repository.scanSingleDir(event.path) }
-                        if (album != null) {
-                            updateState { it.addAlbum(album) }
-                            _statusMessage.value = Strings.Status.newAlbum(album.name)
+            var retryDelayMs = 1_000L
+            while (isActive) {
+                try {
+                    repository.startWatcher(scope)
+                    repository.events.collect { event ->
+                        when (event) {
+                            is FileEvent.AlbumCreated -> {
+                                val album = withContext(Dispatchers.IO) { repository.scanSingleDir(event.path) }
+                                if (album != null) {
+                                    updateState { it.addAlbum(album) }
+                                    _statusMessage.value = Strings.Status.newAlbum(album.name)
+                                }
+                            }
+                            is FileEvent.AlbumDeleted -> {
+                                updateState { it.removeAlbum(event.path) }
+                                _statusMessage.value = Strings.Status.albumRemoved
+                            }
+                            is FileEvent.AlbumRenamed -> {
+                                updateState { it.renameAlbum(event.oldPath, event.newPath) }
+                                _statusMessage.value = Strings.Status.albumRenamed
+                            }
+                            is FileEvent.AlbumModified -> {
+                                val fresh = withContext(Dispatchers.IO) { repository.scanSingleDir(event.path) }
+                                updateState { if (fresh == null) it.removeAlbum(event.path) else it.addAlbum(fresh) }
+                            }
+                            is FileEvent.ImageCreated, is FileEvent.ImageDeleted, is FileEvent.ImageModified -> {
+                                val albumPath = when (event) {
+                                    is FileEvent.ImageCreated -> event.albumPath
+                                    is FileEvent.ImageDeleted -> event.albumPath
+                                    is FileEvent.ImageModified -> event.albumPath
+                                    else -> return@collect
+                                }
+                                val fresh = withContext(Dispatchers.IO) { repository.scanSingleDir(albumPath) }
+                                updateState { if (fresh == null) it.removeAlbum(albumPath) else it.addAlbum(fresh) }
+                            }
                         }
                     }
-                    is FileEvent.AlbumDeleted -> {
-                        updateState { it.removeAlbum(event.path) }
-                        _statusMessage.value = Strings.Status.albumRemoved
-                    }
-                    is FileEvent.AlbumRenamed -> {
-                        updateState { it.renameAlbum(event.oldPath, event.newPath) }
-                        _statusMessage.value = Strings.Status.albumRenamed
-                    }
-                    is FileEvent.AlbumModified -> {
-                        val path = event.path
-                        val fresh = withContext(Dispatchers.IO) { repository.scanSingleDir(path) }
-                        updateState { if (fresh == null) it.removeAlbum(path) else it.addAlbum(fresh) }
-                    }
-                    is FileEvent.ImageCreated -> {
-                        val path = event.albumPath
-                        val fresh = withContext(Dispatchers.IO) { repository.scanSingleDir(path) }
-                        updateState { if (fresh == null) it.removeAlbum(path) else it.addAlbum(fresh) }
-                    }
-                    is FileEvent.ImageDeleted -> {
-                        val path = event.albumPath
-                        val fresh = withContext(Dispatchers.IO) { repository.scanSingleDir(path) }
-                        updateState { if (fresh == null) it.removeAlbum(path) else it.addAlbum(fresh) }
-                    }
-                    is FileEvent.ImageModified -> {
-                        val path = event.albumPath
-                        val fresh = withContext(Dispatchers.IO) { repository.scanSingleDir(path) }
-                        updateState { if (fresh == null) it.removeAlbum(path) else it.addAlbum(fresh) }
-                    }
+                    return@launch
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    repository.stopWatcher()
+                    LinLogger.e("GalleryStateHolder", "File watcher failed; retrying without interrupting gallery use", error)
+                    _statusMessage.value = "Live folder updates are temporarily unavailable. Retrying..."
+                    delay(retryDelayMs)
+                    retryDelayMs = (retryDelayMs * 2).coerceAtMost(10_000L)
                 }
-            }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                LinLogger.e("GalleryStateHolder", "File watcher unavailable; gallery can continue without live updates", error)
-                _statusMessage.value = "Live folder updates are unavailable. The gallery can still be used."
             }
         }
     }
