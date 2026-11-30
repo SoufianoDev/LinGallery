@@ -65,13 +65,14 @@ fun main() = application {
     fun shutdown(exitCode: Int) {
         if (shutdownRequested) return
         shutdownRequested = true
+        val module = moduleToCleanup
         exitApplication()
 
         // Native FUSE teardown is synchronous. Keep it off the Compose event
         // thread, but do not terminate the JVM until all tracked mounts have
         // been asked to unmount and their FUSE threads have been joined.
         Thread({
-            runCatching { moduleToCleanup?.cleanup() }
+            runCatching { module?.cleanup() }
                 .onFailure { System.err.println("LinGallery shutdown cleanup failed: ${it.message}") }
             appScope.cancel()
             exitProcess(exitCode)
