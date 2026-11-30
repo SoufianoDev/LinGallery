@@ -59,17 +59,34 @@ fun main() = application {
     val appScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.Default) }
     val windowState = rememberWindowState(width = 1400.dp, height = 900.dp)
     var crashInfo by remember { mutableStateOf<CrashInfo?>(null) }
+    var moduleToCleanup by remember { mutableStateOf<AppModule?>(null) }
+    var shutdownRequested by remember { mutableStateOf(false) }
+
+    fun shutdown(exitCode: Int) {
+        if (shutdownRequested) return
+        shutdownRequested = true
+        exitApplication()
+
+        // Native FUSE teardown is synchronous. Keep it off the Compose event
+        // thread, but do not terminate the JVM until all tracked mounts have
+        // been asked to unmount and their FUSE threads have been joined.
+        Thread({
+            runCatching { moduleToCleanup?.cleanup() }
+                .onFailure { System.err.println("LinGallery shutdown cleanup failed: ${it.message}") }
+            appScope.cancel()
+            exitProcess(exitCode)
+        }, "lingallery-shutdown").apply {
+            isDaemon = false
+            start()
+        }
+    }
 
     SideEffect {
         CrashHandler.setOnCrashListener { info -> crashInfo = info }
     }
 
     Window(
-        onCloseRequest = {
-            appScope.cancel()
-            exitApplication()
-            exitProcess(0)
-        },
+        onCloseRequest = { shutdown(0) },
         title = Strings.App.name,
         state = windowState
     ) {
@@ -83,6 +100,7 @@ fun main() = application {
         val module = remember {
             AppModule(appScope, window).also { it.init() }
         }
+        SideEffect { moduleToCleanup = module }
         LinGalleryTheme(darkTheme = true) {
             when {
                 crashInfo != null -> CrashErrorDialog(
@@ -91,21 +109,21 @@ fun main() = application {
                         val info = crashInfo
                         CrashHandler.markCrashHandled()
                         if (info != null) runCatching { IssueReporter.open("App Crash", info.toIssueBody()) }
-                        appScope.cancel()
-                        exitApplication()
-                        exitProcess(1)
+                        shutdown(1)
                     },
                     onExit = {
                         CrashHandler.markCrashHandled()
-                        exitApplication()
-                        exitProcess(1)
+                        shutdown(1)
                     }
                 )
                 else -> App(module)
             }
         }
         DisposableEffect(module) {
-            onDispose { module.cleanup() }
+            onDispose {
+                if (!shutdownRequested) module.cleanup()
+                if (moduleToCleanup === module) moduleToCleanup = null
+            }
         }
     }
 }
