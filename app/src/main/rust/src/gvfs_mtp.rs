@@ -186,6 +186,18 @@ fn ensure_gvfs_main_loop() -> Result<()> {
     Ok(())
 }
 
+/// Cancel GIO operations on the same global-default-context thread that
+/// dispatches their callbacks. GVFS's enumerator has a cross-thread
+/// cancellation race when its cancelled signal is emitted concurrently with
+/// completion; queueing cancellation here keeps both paths serialized.
+pub fn cancel_on_default_context(cancellable: &gio::Cancellable) -> Result<()> {
+    ensure_gvfs_main_loop()?;
+
+    let cancellable = cancellable.clone();
+    glib::source::idle_add_once(move || cancellable.cancel());
+    Ok(())
+}
+
 struct PendingDirectoryEnumeration {
     enumerator: gio::FileEnumerator,
     cancellable: gio::Cancellable,
@@ -352,6 +364,33 @@ pub fn read_range(
 #[cfg(test)]
 mod tests {
     use gio::prelude::CancellableExt;
+
+    #[test]
+    fn cancellation_signal_runs_on_the_gvfs_default_context_thread() {
+        use gio::prelude::*;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let caller = thread::current().id();
+        let cancellable = gio::Cancellable::new();
+        let (sender, receiver) = mpsc::channel();
+        let _handler = cancellable
+            .connect_cancelled(move |_| {
+                let _ = sender.send(thread::current().id());
+            })
+            .expect("cancellation handler should connect");
+
+        super::cancel_on_default_context(&cancellable)
+            .expect("cancellation should be queued on the default context");
+
+        let callback_thread = receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the default context should deliver the cancellation signal");
+
+        assert_ne!(callback_thread, caller);
+        assert!(cancellable.is_cancelled());
+    }
 
     #[test]
     fn enumerate_children_returns_immediately_when_already_cancelled() {
