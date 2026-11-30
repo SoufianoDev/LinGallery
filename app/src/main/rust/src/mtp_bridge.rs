@@ -100,6 +100,10 @@ fn unmount_gallery_session(session: Option<fuser::BackgroundSession>, serial: &s
     }
 }
 
+pub fn cancel_device_io(serial: &str) {
+    cancel_device_io_for_serial(serial, false);
+}
+
 fn cancel_device_io_for_serial(serial: &str, remove_tracking: bool) {
     let cancelled = {
         let mut flags = CANCEL_FLAGS.lock().unwrap();
@@ -1537,7 +1541,7 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
 
     // Cancel on the GLib context that owns the GVFS callbacks. Keep the
     // tracking entries until nativeUnmountDevice performs final teardown.
-    cancel_device_io_for_serial(&serial, false);
+    cancel_device_io(&serial);
     lin_log!(
         crate::lin_logger::LEVEL_DEBUG,
         "mtp_bridge",
