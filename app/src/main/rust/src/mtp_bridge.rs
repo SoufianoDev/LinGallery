@@ -100,6 +100,50 @@ fn unmount_gallery_session(session: Option<fuser::BackgroundSession>, serial: &s
     }
 }
 
+fn cancel_device_io_for_serial(serial: &str, remove_tracking: bool) {
+    let cancelled = {
+        let mut flags = CANCEL_FLAGS.lock().unwrap();
+        if remove_tracking {
+            flags.remove(serial)
+        } else {
+            flags.get(serial).cloned()
+        }
+    };
+    if let Some(cancelled) = cancelled {
+        cancelled.store(true, Ordering::Relaxed);
+    }
+
+    let cancellable = {
+        let mut cancellables = GIO_CANCELLABLES.lock().unwrap();
+        if remove_tracking {
+            cancellables.remove(serial)
+        } else {
+            cancellables.get(serial).cloned()
+        }
+    };
+    if let Some(cancellable) = cancellable {
+        if let Err(error) = gvfs_mtp::cancel_on_default_context(&cancellable) {
+            lin_log!(
+                crate::lin_logger::LEVEL_ERROR,
+                "mtp_bridge",
+                "Could not queue GVFS cancellation for {}: {}",
+                serial,
+                error
+            );
+        }
+    }
+}
+
+pub fn unmount_device(serial: &str) -> bool {
+    cancel_device_io_for_serial(serial, true);
+
+    let entry = MOUNTS.lock().unwrap().remove(serial);
+    match entry {
+        Some(mount) => unmount_gallery_session(mount._session, serial),
+        None => false,
+    }
+}
+
 fn mtp_io_sem() -> &'static Semaphore {
     use std::sync::OnceLock;
     static SEM: OnceLock<Semaphore> = OnceLock::new();
@@ -1491,31 +1535,13 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         Err(_) => return,
     };
 
-    // Stop PITS and cancel every in-flight GIO request as soon as USB removal
-    // is detected. Keep the entries registered until nativeUnmountDevice so
-    // the later teardown remains idempotent and owns map cleanup.
-    let cancelled = CANCEL_FLAGS.lock().unwrap().get(&serial).cloned();
-    if let Some(cancelled) = cancelled {
-        cancelled.store(true, Ordering::Relaxed);
-    }
-
-    let cancellable = GIO_CANCELLABLES.lock().unwrap().get(&serial).cloned();
-    if let Some(cancellable) = cancellable {
-        if let Err(error) = gvfs_mtp::cancel_on_default_context(&cancellable) {
-            lin_log!(
-                crate::lin_logger::LEVEL_ERROR,
-                "mtp_bridge",
-                "Could not queue GVFS cancellation for disconnected device {}: {}",
-                serial,
-                error
-            );
-        }
-    }
-
+    // Cancel on the GLib context that owns the GVFS callbacks. Keep the
+    // tracking entries until nativeUnmountDevice performs final teardown.
+    cancel_device_io_for_serial(&serial, false);
     lin_log!(
         crate::lin_logger::LEVEL_DEBUG,
         "mtp_bridge",
-        "Cancelled active GVFS I/O for disconnected device {}",
+        "Queued cancellation of active GVFS I/O for disconnected device {}",
         serial
     );
 }
@@ -1531,31 +1557,10 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         Err(_) => return JNI_FALSE,
     };
 
-    if let Some(cancelled) = CANCEL_FLAGS.lock().unwrap().remove(&serial) {
-        cancelled.store(true, Ordering::Relaxed);
-    }
-    if let Some(cancellable) = GIO_CANCELLABLES.lock().unwrap().remove(&serial) {
-        if let Err(error) = gvfs_mtp::cancel_on_default_context(&cancellable) {
-            lin_log!(
-                crate::lin_logger::LEVEL_ERROR,
-                "mtp_bridge",
-                "Could not queue GVFS cancellation before unmount for {}: {}",
-                serial,
-                error
-            );
-        }
-    }
-
-    let entry = MOUNTS.lock().unwrap().remove(&serial);
-    match entry {
-        Some(mount) => {
-            if unmount_gallery_session(mount._session, &serial) {
-                JNI_TRUE
-            } else {
-                JNI_FALSE
-            }
-        }
-        None => JNI_FALSE,
+    if unmount_device(&serial) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
     }
 }
 
@@ -1570,21 +1575,7 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         Err(_) => return 0,
     };
 
-    if let Some(cancelled) = CANCEL_FLAGS.lock().unwrap().remove(&serial) {
-        cancelled.store(true, Ordering::Relaxed);
-    }
-    if let Some(cancellable) = GIO_CANCELLABLES.lock().unwrap().remove(&serial) {
-        if let Err(error) = gvfs_mtp::cancel_on_default_context(&cancellable) {
-            lin_log!(
-                crate::lin_logger::LEVEL_ERROR,
-                "mtp_bridge",
-                "Could not queue GVFS cancellation during cleanup for {}: {}",
-                serial,
-                error
-            );
-        }
-    }
-
+    cancel_device_io_for_serial(&serial, true);
     let entry = MOUNTS.lock().unwrap().remove(&serial);
     let bytes_freed = match entry {
         Some(entry) => {
