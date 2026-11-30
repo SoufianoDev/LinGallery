@@ -98,10 +98,18 @@ class MtpProtocol(
     override fun stop() {
         stopping = true
 
+        // Stop the event collector first so it cannot add new per-device
+        // jobs after the shutdown snapshot has been taken.
+        val eventJob = mountJob
+        eventJob?.cancel()
+        mountJob = null
+        runBlocking(Dispatchers.IO) {
+            eventJob?.join()
+        }
+
         // Cancel every known serial, including mount attempts that have not
         // yet published a FUSE mount path.
         val jobsToJoin = serialJobs.values.toList()
-        val eventJob = mountJob
         val serialsToCancel = HashSet<String>().apply {
             addAll(serialJobs.keys)
             addAll(mountPaths.keys)
@@ -112,16 +120,13 @@ class MtpProtocol(
                 .onFailure { LinLogger.e("MtpProtocol", "Failed to cancel native I/O for $serial", it) }
         }
 
-        eventJob?.cancel()
         jobsToJoin.forEach { it.cancel() }
-        mountJob = null
 
         // JNI mount/probe calls are synchronous inside their coroutines. Wait
         // for those transactions to observe native cancellation before taking
         // the final mount snapshot and exiting the JVM.
         runBlocking(Dispatchers.IO) {
             jobsToJoin.joinAll()
-            eventJob?.join()
         }
         serialJobs.clear()
         mountingSerials.clear()
@@ -179,6 +184,7 @@ class MtpProtocol(
     private suspend fun handleEvent(event: MtpEvent) {
         when (event) {
             is MtpEvent.DeviceDetected -> {
+                if (stopping) return
                 if (event.serial in suppressedSerials) {
                     LinLogger.d("MtpProtocol", "DeviceDetected suppressed for ${event.serial} (waiting for user action)")
                     return
@@ -653,6 +659,7 @@ class MtpProtocol(
     }
 
     override fun establishConnection(deviceId: String) {
+        if (stopping) return
         val state = _deviceStates.value[deviceId] as? MtpDeviceState
         val manufacturer = state?.manufacturer ?: ""
         val model = state?.model ?: ""
