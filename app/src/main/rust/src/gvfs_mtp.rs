@@ -7,6 +7,7 @@ const MOUNT_TRACKER_NAME: &str = "org.gtk.vfs.Daemon";
 const MOUNT_TRACKER_PATH: &str = "/org/gtk/vfs/mounttracker";
 const MOUNT_TRACKER_INTERFACE: &str = "org.gtk.vfs.MountTracker";
 const FILE_ATTRIBUTES: &str = "standard::name,standard::type,standard::size,standard::content-type,time::modified,time::modified-usec";
+const FILES_PER_BATCH: i32 = 512;
 
 #[derive(Clone, Debug)]
 pub struct GvfsMtpDevice {
@@ -194,21 +195,34 @@ struct PendingDirectoryEnumeration {
 
 impl PendingDirectoryEnumeration {
     fn request_next_batch(self) {
+        if self.cancellable.is_cancelled() {
+            self.finish(Err("GVFS MTP directory enumeration was cancelled".to_string()));
+            return;
+        }
+
         let enumerator = self.enumerator.clone();
         let cancellable = self.cancellable.clone();
 
         enumerator.next_files_async(
-            128,
+            FILES_PER_BATCH,
             glib::Priority::DEFAULT,
             Some(&cancellable),
             move |result| match result {
-                Ok(batch) if batch.is_empty() => {
-                    let mut state = self;
-                    let entries = std::mem::take(&mut state.entries);
-                    state.finish(Ok(entries));
-                }
                 Ok(batch) => {
                     let mut state = self;
+                    if state.cancellable.is_cancelled() {
+                        state.finish(Err(
+                            "GVFS MTP directory enumeration was cancelled".to_string(),
+                        ));
+                        return;
+                    }
+
+                    if batch.is_empty() {
+                        let entries = std::mem::take(&mut state.entries);
+                        state.finish(Ok(entries));
+                        return;
+                    }
+
                     for info in batch {
                         let name = info.name().to_string_lossy().into_owned();
                         let child = state.enumerator.child(&info);
@@ -283,13 +297,21 @@ pub fn enumerate_children(uri: &str, cancellable: &gio::Cancellable) -> Result<V
             glib::Priority::DEFAULT,
             Some(&cancellable_for_call),
             move |result| match result {
-                Ok(enumerator) => PendingDirectoryEnumeration {
-                    enumerator,
-                    cancellable: cancellable_for_state,
-                    entries: Vec::new(),
-                    sender,
+                Ok(enumerator) => {
+                    let state = PendingDirectoryEnumeration {
+                        enumerator,
+                        cancellable: cancellable_for_state,
+                        entries: Vec::new(),
+                        sender,
+                    };
+                    if state.cancellable.is_cancelled() {
+                        state.finish(Err(
+                            "GVFS MTP directory enumeration was cancelled".to_string(),
+                        ));
+                    } else {
+                        state.request_next_batch();
+                    }
                 }
-                .request_next_batch(),
                 Err(error) => {
                     let _ = sender.send(Err(format!(
                         "GVFS could not open the MTP directory: {error}"
@@ -327,6 +349,17 @@ pub fn read_range(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn enumerate_children_returns_immediately_when_already_cancelled() {
+        let cancellable = gio::Cancellable::new();
+        cancellable.cancel();
+
+        let error = super::enumerate_children("mtp://unused/", &cancellable)
+            .expect_err("a pre-cancelled enumeration must not start");
+
+        assert!(error.to_string().contains("cancelled before it started"));
+    }
+
     #[test]
     fn gvfs_callbacks_are_dispatched_on_the_default_context_without_a_thread_default() {
         let caller = std::thread::current().id();
