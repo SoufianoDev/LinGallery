@@ -244,9 +244,9 @@ impl PendingDirectoryEnumeration {
             None::<&gio::Cancellable>,
             move |close_result| {
                 let result = match result {
-                    Ok(entries) => close_result
-                        .map(|()| entries)
-                        .map_err(|error| format!("GVFS failed to close the MTP enumerator: {error}")),
+                    Ok(entries) => close_result.map(|()| entries).map_err(|error| {
+                        format!("GVFS failed to close the MTP enumerator: {error}")
+                    }),
                     Err(error) => Err(error),
                 };
                 let _ = sender.send(result);
@@ -267,7 +267,9 @@ pub fn enumerate_children(uri: &str, cancellable: &gio::Cancellable) -> Result<V
     // callbacks, without assigning a custom thread-default context.
     glib::source::idle_add_once(move || {
         if cancellable.is_cancelled() {
-            let _ = sender.send(Err("MTP enumeration cancelled before it started".to_string()));
+            let _ = sender.send(Err(
+                "MTP enumeration cancelled before it started".to_string()
+            ));
             return;
         }
 
