@@ -349,6 +349,8 @@ pub fn read_range(
 
 #[cfg(test)]
 mod tests {
+    use gio::prelude::CancellableExt;
+
     #[test]
     fn enumerate_children_returns_immediately_when_already_cancelled() {
         let cancellable = gio::Cancellable::new();
