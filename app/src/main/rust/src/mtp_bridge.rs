@@ -73,10 +73,7 @@ fn gallery_fuse_config() -> Config {
     config
 }
 
-fn unmount_gallery_session(
-    session: Option<fuser::BackgroundSession>,
-    serial: &str,
-) -> bool {
+fn unmount_gallery_session(session: Option<fuser::BackgroundSession>, serial: &str) -> bool {
     match session {
         Some(session) => match session.umount_and_join() {
             Ok(()) => {
