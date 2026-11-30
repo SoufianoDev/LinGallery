@@ -202,7 +202,11 @@ impl PendingDirectoryEnumeration {
             glib::Priority::DEFAULT,
             Some(&cancellable),
             move |result| match result {
-                Ok(batch) if batch.is_empty() => self.finish(Ok(self.entries)),
+                Ok(batch) if batch.is_empty() => {
+                    let mut state = self;
+                    let entries = std::mem::take(&mut state.entries);
+                    state.finish(Ok(entries));
+                }
                 Ok(batch) => {
                     let mut state = self;
                     for info in batch {
