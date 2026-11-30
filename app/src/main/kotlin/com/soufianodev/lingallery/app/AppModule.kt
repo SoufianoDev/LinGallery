@@ -23,6 +23,7 @@ import java.awt.GraphicsEnvironment
 import java.awt.Rectangle
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.util.concurrent.atomic.AtomicBoolean
 
 class AppModule(
     private val scope: CoroutineScope,
@@ -49,6 +50,7 @@ class AppModule(
     )
 
     private var savedWindowBounds: WindowBounds? = null
+    private val cleanupStarted = AtomicBoolean(false)
 
     val displayNameResolver = DeviceDisplayNameResolver()
 
@@ -141,6 +143,8 @@ class AppModule(
     }
 
     fun cleanup() {
+        if (!cleanupStarted.compareAndSet(false, true)) return
+
         MemoryManager.stopMonitoring()
         mtpProtocol.stop()
         galleryRepository.stopWatcher()
