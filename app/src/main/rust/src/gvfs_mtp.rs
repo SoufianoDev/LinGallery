@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Context, Result};
-use futures::channel::oneshot;
 use gio::prelude::*;
+use std::sync::{mpsc, OnceLock};
+use std::thread;
 
 const MOUNT_TRACKER_NAME: &str = "org.gtk.vfs.Daemon";
 const MOUNT_TRACKER_PATH: &str = "/org/gtk/vfs/mounttracker";
@@ -155,73 +156,147 @@ async fn host_candidates(serial: &str) -> Result<Vec<String>> {
     Ok(candidates)
 }
 
+// GDaemonFile does not support thread-default main contexts. Keep all async
+// GIO operations on the global default context and pump it on one dedicated
+// thread. In particular, do not wrap these operations in MainContext::block_on.
+fn ensure_gvfs_main_loop() -> Result<()> {
+    static GVFS_MAIN_LOOP: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+
+    let result = GVFS_MAIN_LOOP.get_or_init(|| {
+        let (ready_sender, ready_receiver) = mpsc::sync_channel(0);
+
+        thread::Builder::new()
+            .name("lingallery-gvfs-main".to_string())
+            .spawn(move || {
+                let main_loop = glib::MainLoop::new(None, false);
+                glib::source::idle_add_once(move || {
+                    let _ = ready_sender.send(());
+                });
+                main_loop.run();
+            })
+            .map_err(|error| format!("Cannot start the GVFS main loop: {error}"))?;
+
+        ready_receiver
+            .recv()
+            .map_err(|error| format!("GVFS main loop did not start: {error}"))
+    });
+
+    result.as_ref().map_err(|error| anyhow!("{error}"))?;
+    Ok(())
+}
+
+struct PendingDirectoryEnumeration {
+    enumerator: gio::FileEnumerator,
+    cancellable: gio::Cancellable,
+    entries: Vec<GvfsEntry>,
+    sender: mpsc::Sender<std::result::Result<Vec<GvfsEntry>, String>>,
+}
+
+impl PendingDirectoryEnumeration {
+    fn request_next_batch(self) {
+        let enumerator = self.enumerator.clone();
+        let cancellable = self.cancellable.clone();
+
+        enumerator.next_files_async(
+            128,
+            glib::Priority::DEFAULT,
+            Some(&cancellable),
+            move |result| match result {
+                Ok(batch) if batch.is_empty() => self.finish(Ok(self.entries)),
+                Ok(batch) => {
+                    let mut state = self;
+                    for info in batch {
+                        let name = info.name().to_string_lossy().into_owned();
+                        let child = state.enumerator.child(&info);
+                        state.entries.push(GvfsEntry {
+                            name,
+                            uri: child.uri().to_string(),
+                            is_dir: info.file_type() == gio::FileType::Directory,
+                            size: info.size().max(0) as u64,
+                            modified_ms: modified_time_ms(&info),
+                            content_type: info
+                                .content_type()
+                                .map(|value| value.to_string())
+                                .unwrap_or_default(),
+                        });
+                    }
+                    state.request_next_batch();
+                }
+                Err(error) => self.finish(Err(format!(
+                    "GVFS failed while reading an MTP directory batch: {error}"
+                ))),
+            },
+        );
+    }
+
+    fn finish(self, result: std::result::Result<Vec<GvfsEntry>, String>) {
+        let enumerator = self.enumerator.clone();
+        let sender = self.sender;
+
+        // Closing is asynchronous and runs on the same default context.
+        // Do not pass the cancelled token here: cleanup must still be allowed.
+        enumerator.close_async(
+            glib::Priority::DEFAULT,
+            None::<&gio::Cancellable>,
+            move |close_result| {
+                let result = match result {
+                    Ok(entries) => close_result
+                        .map(|()| entries)
+                        .map_err(|error| format!("GVFS failed to close the MTP enumerator: {error}")),
+                    Err(error) => Err(error),
+                };
+                let _ = sender.send(result);
+            },
+        );
+    }
+}
+
 pub fn enumerate_children(uri: &str, cancellable: &gio::Cancellable) -> Result<Vec<GvfsEntry>> {
-    let context = glib::MainContext::new();
-    context.block_on(async {
-        let directory = gio::File::for_uri(uri);
-        let (sender, receiver) = oneshot::channel();
+    ensure_gvfs_main_loop()?;
+
+    let (sender, receiver) = mpsc::channel();
+    let uri = uri.to_string();
+    let cancellable = cancellable.clone();
+
+    // idle_add_once always queues onto the global default context. This keeps
+    // GDaemonFile and its enumerator on the one thread that dispatches their
+    // callbacks, without assigning a custom thread-default context.
+    glib::source::idle_add_once(move || {
+        if cancellable.is_cancelled() {
+            let _ = sender.send(Err("MTP enumeration cancelled before it started".to_string()));
+            return;
+        }
+
+        let directory = gio::File::for_uri(&uri);
+        let cancellable_for_call = cancellable.clone();
+        let cancellable_for_state = cancellable.clone();
+
         directory.enumerate_children_async(
             FILE_ATTRIBUTES,
             gio::FileQueryInfoFlags::NONE,
             glib::Priority::DEFAULT,
-            Some(cancellable),
-            move |result| {
-                let _ = sender.send(result);
+            Some(&cancellable_for_call),
+            move |result| match result {
+                Ok(enumerator) => PendingDirectoryEnumeration {
+                    enumerator,
+                    cancellable: cancellable_for_state,
+                    entries: Vec::new(),
+                    sender,
+                }
+                .request_next_batch(),
+                Err(error) => {
+                    let _ = sender.send(Err(format!(
+                        "GVFS could not open the MTP directory: {error}"
+                    )));
+                }
             },
         );
+    });
 
-        let enumerator = receiver
-            .await
-            .map_err(|_| anyhow!("GIO directory enumeration callback was dropped"))?
-            .context("GVFS could not open the MTP directory")?;
-
-        let mut entries = Vec::new();
-        loop {
-            if cancellable.is_cancelled() {
-                return Err(anyhow!("MTP enumeration cancelled"));
-            }
-
-            let (sender, receiver) = oneshot::channel();
-            enumerator.next_files_async(
-                128,
-                glib::Priority::DEFAULT,
-                Some(cancellable),
-                move |result| {
-                    let _ = sender.send(result);
-                },
-            );
-
-            let batch = receiver
-                .await
-                .map_err(|_| anyhow!("GIO batch callback was dropped"))?
-                .context("GVFS failed while reading an MTP directory batch")?;
-            if batch.is_empty() {
-                break;
-            }
-
-            for info in batch {
-                let name = info.name().to_string_lossy().into_owned();
-                let child = enumerator.child(&info);
-                let modified_ms = modified_time_ms(&info);
-                entries.push(GvfsEntry {
-                    name,
-                    uri: child.uri().to_string(),
-                    is_dir: info.file_type() == gio::FileType::Directory,
-                    size: info.size().max(0) as u64,
-                    modified_ms,
-                    content_type: info
-                        .content_type()
-                        .map(|value| value.to_string())
-                        .unwrap_or_default(),
-                });
-            }
-        }
-
-        enumerator
-            .close(Some(cancellable))
-            .context("GVFS failed to close the MTP directory enumerator")?;
-        Ok(entries)
-    })
+    receiver
+        .recv()
+        .map_err(|error| anyhow!("GVFS enumeration callback channel closed: {error}"))?
+        .map_err(|error| anyhow!(error))
 }
 
 pub fn read_range(
@@ -246,6 +321,27 @@ pub fn read_range(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gvfs_callbacks_are_dispatched_on_the_default_context_without_a_thread_default() {
+        let caller = std::thread::current().id();
+        super::ensure_gvfs_main_loop().expect("GVFS main loop should start");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        glib::source::idle_add_once(move || {
+            let _ = sender.send((
+                std::thread::current().id(),
+                glib::MainContext::thread_default().is_some(),
+            ));
+        });
+
+        let (callback_thread, has_thread_default) = receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("the GVFS default context should dispatch idle callbacks");
+
+        assert_ne!(callback_thread, caller);
+        assert!(!has_thread_default);
+    }
+
     #[test]
     fn gvfs_host_matching_is_exact() {
         let candidates = vec!["usb-device-serial".to_string(), "[usb:001,007]".to_string()];
