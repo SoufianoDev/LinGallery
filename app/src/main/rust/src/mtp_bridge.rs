@@ -57,6 +57,52 @@ fn mtp_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+fn gallery_fuse_config() -> Config {
+    let mut config = Config::default();
+    config.mount_options = vec![
+        MountOption::RO,
+        MountOption::NoExec,
+        MountOption::AutoUnmount,
+    ];
+    // AutoUnmount requires an allow-other ACL at the kernel mount layer.
+    // RootAndOwner preserves the intended access policy: only the mounting
+    // user and root can access this private read-only projection.
+    config.acl = fuser::SessionACL::RootAndOwner;
+    config.n_threads = Some(4);
+    config.clone_fd = false;
+    config
+}
+
+fn unmount_gallery_session(
+    session: Option<fuser::BackgroundSession>,
+    serial: &str,
+) -> bool {
+    match session {
+        Some(session) => match session.umount_and_join() {
+            Ok(()) => {
+                lin_log!(
+                    crate::lin_logger::LEVEL_INFO,
+                    "mtp_bridge",
+                    "FUSE session unmounted and joined for {}",
+                    serial
+                );
+                true
+            }
+            Err(error) => {
+                lin_log!(
+                    crate::lin_logger::LEVEL_ERROR,
+                    "mtp_bridge",
+                    "FUSE session could not be fully unmounted for {}: {}",
+                    serial,
+                    error
+                );
+                false
+            }
+        },
+        None => true,
+    }
+}
+
 fn mtp_io_sem() -> &'static Semaphore {
     use std::sync::OnceLock;
     static SEM: OnceLock<Semaphore> = OnceLock::new();
@@ -1158,11 +1204,10 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         Ok(value) => value.into(),
         Err(_) => return MTP_ERR_GENERIC,
     };
-    let mount_path_str: String = match env.get_string(&mount_path_jstr) {
-        Ok(value) => value.into(),
+    let mount_path: PathBuf = match env.get_string(&mount_path_jstr) {
+        Ok(value) => PathBuf::from(String::from(value)),
         Err(_) => return MTP_ERR_GENERIC,
     };
-    let mount_path = PathBuf::from(&mount_path_str);
 
     mtp_runtime().block_on(async {
         let provider = match GvfsMtpDevice::discover(&serial).await {
@@ -1219,7 +1264,15 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
                 };
             }
             Err(_) => {
-                cancellable.cancel();
+                if let Err(error) = gvfs_mtp::cancel_on_default_context(&cancellable) {
+                    lin_log!(
+                        crate::lin_logger::LEVEL_ERROR,
+                        "mtp_bridge",
+                        "Could not queue GVFS cancellation after storage timeout for {}: {}",
+                        serial,
+                        error
+                    );
+                }
                 lin_log!(
                     crate::lin_logger::LEVEL_ERROR,
                     "mtp_bridge",
@@ -1251,14 +1304,7 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         let fs = LazyGalleryFs::new_empty(mount_path.clone(), &root_entries, cancellable.clone());
         let shared = Arc::clone(&fs.inner.shared);
 
-        let _ = std::process::Command::new("fusermount")
-            .args(["-uz", &mount_path_str])
-            .output();
-
-        let mut config = Config::default();
-        config.mount_options = vec![MountOption::RO, MountOption::NoExec];
-        config.n_threads = Some(4);
-        config.clone_fd = false;
+        let config = gallery_fuse_config();
 
         let background = match fuser::Session::new(fs, &mount_path, &config)
             .and_then(|session| session.spawn())
@@ -1458,7 +1504,15 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
 
     let cancellable = GIO_CANCELLABLES.lock().unwrap().get(&serial).cloned();
     if let Some(cancellable) = cancellable {
-        cancellable.cancel();
+        if let Err(error) = gvfs_mtp::cancel_on_default_context(&cancellable) {
+            lin_log!(
+                crate::lin_logger::LEVEL_ERROR,
+                "mtp_bridge",
+                "Could not queue GVFS cancellation for disconnected device {}: {}",
+                serial,
+                error
+            );
+        }
     }
 
     lin_log!(
@@ -1484,23 +1538,25 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         cancelled.store(true, Ordering::Relaxed);
     }
     if let Some(cancellable) = GIO_CANCELLABLES.lock().unwrap().remove(&serial) {
-        cancellable.cancel();
+        if let Err(error) = gvfs_mtp::cancel_on_default_context(&cancellable) {
+            lin_log!(
+                crate::lin_logger::LEVEL_ERROR,
+                "mtp_bridge",
+                "Could not queue GVFS cancellation before unmount for {}: {}",
+                serial,
+                error
+            );
+        }
     }
 
     let entry = MOUNTS.lock().unwrap().remove(&serial);
     match entry {
         Some(mount) => {
-            let path = mount.mount_path.to_string_lossy().to_string();
-            let _ = std::process::Command::new("fusermount")
-                .args(["-u", &path])
-                .output();
-            lin_log!(
-                crate::lin_logger::LEVEL_INFO,
-                "mtp_bridge",
-                "Unmounted LinGallery read-through view for {}",
-                serial
-            );
-            JNI_TRUE
+            if unmount_gallery_session(mount._session, &serial) {
+                JNI_TRUE
+            } else {
+                JNI_FALSE
+            }
         }
         None => JNI_FALSE,
     }
@@ -1521,15 +1577,32 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         cancelled.store(true, Ordering::Relaxed);
     }
     if let Some(cancellable) = GIO_CANCELLABLES.lock().unwrap().remove(&serial) {
-        cancellable.cancel();
+        if let Err(error) = gvfs_mtp::cancel_on_default_context(&cancellable) {
+            lin_log!(
+                crate::lin_logger::LEVEL_ERROR,
+                "mtp_bridge",
+                "Could not queue GVFS cancellation during cleanup for {}: {}",
+                serial,
+                error
+            );
+        }
     }
 
-    let bytes_freed = MOUNTS
-        .lock()
-        .unwrap()
-        .remove(&serial)
-        .map(|entry| entry.image_index_tsv.len() as jlong)
-        .unwrap_or(0);
+    let entry = MOUNTS.lock().unwrap().remove(&serial);
+    let bytes_freed = match entry {
+        Some(entry) => {
+            if !unmount_gallery_session(entry._session, &serial) {
+                lin_log!(
+                    crate::lin_logger::LEVEL_ERROR,
+                    "mtp_bridge",
+                    "Cleanup for {} is continuing after an unsuccessful FUSE teardown",
+                    serial
+                );
+            }
+            entry.image_index_tsv.len() as jlong
+        }
+        None => 0,
+    };
     tracing::info!("Cleanup for {}: {} bytes freed", serial, bytes_freed);
     let json = serde_json::json!({ "serial": serial, "bytes_freed": bytes_freed });
     call_mtp_callback(
@@ -1615,6 +1688,18 @@ pub fn notify_device_error(env: &mut JNIEnv, serial: &str, message: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gallery_fuse_config_auto_unmounts_without_opening_access_to_all_users() {
+        let config = super::gallery_fuse_config();
+
+        assert!(config.mount_options.contains(&MountOption::RO));
+        assert!(config.mount_options.contains(&MountOption::NoExec));
+        assert!(config.mount_options.contains(&MountOption::AutoUnmount));
+        assert_eq!(config.acl, fuser::SessionACL::RootAndOwner);
+        assert_eq!(config.n_threads, Some(4));
+        assert!(!config.clone_fd);
+    }
+
     #[test]
     fn timeout_errors_are_classified_without_misclassifying_other_failures() {
         assert!(super::is_timeout_error_message("Operation timed out"));
