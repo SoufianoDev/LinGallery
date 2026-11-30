@@ -88,30 +88,177 @@ fn gallery_fuse_config(enable_auto_unmount: bool) -> Config {
     config
 }
 
-fn unmount_gallery_session(session: Option<fuser::BackgroundSession>, serial: &str) -> bool {
-    match session {
-        Some(session) => match session.umount_and_join() {
+const FUSE_UNMOUNT_GRACE: Duration = Duration::from_secs(2);
+const FUSE_ABORT_JOIN_GRACE: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "linux")]
+fn fuse_connection_id(mount_path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    // For FUSE mounts Linux exposes the connection number as st_dev on the
+    // mounted directory. This ties the fusectl operation to this exact mount.
+    std::fs::metadata(mount_path).ok().map(|metadata| metadata.dev())
+}
+
+#[cfg(target_os = "linux")]
+fn abort_stalled_fuse_connection(connection_id: u64, serial: &str) -> bool {
+    let connection = connection_id.to_string();
+    let roots = [
+        PathBuf::from("/sys/fs/fuse/connections"),
+        PathBuf::from("/proc/fs/fuse/connections"),
+    ];
+
+    for root in roots {
+        let directory = root.join(&connection);
+        let waiting_path = directory.join("waiting");
+        let abort_path = directory.join("abort");
+
+        let waiting = match std::fs::read_to_string(&waiting_path)
+            .and_then(|value| {
+                value.trim().parse::<usize>().map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+                })
+            }) {
+            Ok(waiting) => waiting,
+            Err(_) => continue,
+        };
+
+        if waiting == 0 {
+            return false;
+        }
+
+        match std::fs::write(&abort_path, b"1") {
             Ok(()) => {
                 lin_log!(
-                    crate::lin_logger::LEVEL_INFO,
+                    crate::lin_logger::LEVEL_ERROR,
                     "mtp_bridge",
-                    "FUSE session unmounted and joined for {}",
-                    serial
+                    "Aborted stalled FUSE connection {} for {} after {} requests remained pending",
+                    connection,
+                    serial,
+                    waiting
                 );
-                true
+                return true;
             }
             Err(error) => {
                 lin_log!(
                     crate::lin_logger::LEVEL_ERROR,
                     "mtp_bridge",
-                    "FUSE session could not be fully unmounted for {}: {}",
+                    "Could not abort stalled FUSE connection {} for {}: {}",
+                    connection,
                     serial,
                     error
                 );
-                false
             }
-        },
-        None => true,
+        }
+    }
+
+    false
+}
+
+fn unmount_gallery_session(
+    session: Option<fuser::BackgroundSession>,
+    mount_path: &Path,
+    serial: &str,
+) -> bool {
+    let Some(session) = session else {
+        return true;
+    };
+
+    #[cfg(target_os = "linux")]
+    let connection_id = fuse_connection_id(mount_path);
+
+    let (sender, receiver) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let result = session.umount_and_join().map_err(|error| error.to_string());
+        let _ = sender.send(result);
+    });
+
+    match receiver.recv_timeout(FUSE_UNMOUNT_GRACE) {
+        Ok(Ok(())) => {
+            lin_log!(
+                crate::lin_logger::LEVEL_INFO,
+                "mtp_bridge",
+                "FUSE session unmounted and joined for {}",
+                serial
+            );
+            true
+        }
+        Ok(Err(error)) => {
+            lin_log!(
+                crate::lin_logger::LEVEL_ERROR,
+                "mtp_bridge",
+                "FUSE session could not be fully unmounted for {}: {}",
+                serial,
+                error
+            );
+            false
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            lin_log!(
+                crate::lin_logger::LEVEL_ERROR,
+                "mtp_bridge",
+                "FUSE unmount worker exited without a result for {}",
+                serial
+            );
+            false
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            lin_log!(
+                crate::lin_logger::LEVEL_WARN,
+                "mtp_bridge",
+                "FUSE session teardown is still waiting for {} after {} ms",
+                serial,
+                FUSE_UNMOUNT_GRACE.as_millis()
+            );
+
+            #[cfg(target_os = "linux")]
+            let aborted = connection_id
+                .map(|id| abort_stalled_fuse_connection(id, serial))
+                .unwrap_or(false);
+
+            #[cfg(not(target_os = "linux"))]
+            let aborted = false;
+
+            if !aborted {
+                lin_log!(
+                    crate::lin_logger::LEVEL_WARN,
+                    "mtp_bridge",
+                    "No matching stalled FUSE connection could be aborted for {}",
+                    serial
+                );
+            }
+
+            match receiver.recv_timeout(FUSE_ABORT_JOIN_GRACE) {
+                Ok(Ok(())) => {
+                    lin_log!(
+                        crate::lin_logger::LEVEL_INFO,
+                        "mtp_bridge",
+                        "FUSE session teardown completed for {} after the fallback wait",
+                        serial
+                    );
+                    true
+                }
+                Ok(Err(error)) => {
+                    lin_log!(
+                        crate::lin_logger::LEVEL_ERROR,
+                        "mtp_bridge",
+                        "FUSE session teardown failed for {} after fallback: {}",
+                        serial,
+                        error
+                    );
+                    false
+                }
+                Err(_) => {
+                    lin_log!(
+                        crate::lin_logger::LEVEL_ERROR,
+                        "mtp_bridge",
+                        "FUSE session for {} did not stop within the fallback window",
+                        serial
+                    );
+                    false
+                }
+            }
+        }
     }
 }
 
@@ -178,7 +325,7 @@ pub fn unmount_device(serial: &str) -> bool {
 
     let entry = MOUNTS.lock().unwrap().remove(serial);
     let result = match entry {
-        Some(mount) => unmount_gallery_session(mount._session, serial),
+        Some(mount) => unmount_gallery_session(mount._session, &mount.mount_path, serial),
         None => FUSE_UNMOUNT_RESULTS
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -1479,7 +1626,7 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
             .unwrap_or_else(|error| error.into_inner());
         if cancelled.load(Ordering::Relaxed) || cancellable.is_cancelled() {
             drop(mount_guard);
-            let _ = unmount_gallery_session(Some(background), &serial);
+            let _ = unmount_gallery_session(Some(background), &mount_path, &serial);
             return MTP_ERR_GENERIC;
         }
 
