@@ -58,7 +58,9 @@ fn mtp_runtime() -> &'static tokio::runtime::Runtime {
 }
 
 fn fuse_conf_allows_allow_other(contents: &str) -> bool {
-    contents.lines().any(|line| line.trim() == "user_allow_other")
+    contents
+        .lines()
+        .any(|line| line.trim() == "user_allow_other")
 }
 
 fn auto_unmount_is_supported_for_current_user() -> bool {
