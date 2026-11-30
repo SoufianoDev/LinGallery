@@ -31,6 +31,8 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.nio.file.Files
 import java.nio.file.Path
@@ -72,6 +74,7 @@ class MtpProtocol(
     private val lastBatchUpdates = ConcurrentHashMap<String, Long>()
     private var mountJob: Job? = null
     private var initialized = false
+    @Volatile private var stopping = false
 
     private val serialJobs = ConcurrentHashMap<String, Job>()
     private val mountingSerials = ConcurrentHashMap.newKeySet<String>()
@@ -81,6 +84,7 @@ class MtpProtocol(
 
     override fun start() {
         if (initialized) return
+        stopping = false
         cleanupStaleMounts()
         mountJob = scope.launch {
             EventBus.mtpEvents.collect { event ->
@@ -92,9 +96,41 @@ class MtpProtocol(
     }
 
     override fun stop() {
-        // Snapshot both published mounts and disconnecting devices. A
-        // disconnect may already have removed its path from mountPaths while
-        // its asynchronous native teardown is still in progress.
+        stopping = true
+
+        // Cancel every known serial, including mount attempts that have not
+        // yet published a FUSE mount path.
+        val jobsToJoin = serialJobs.values.toList()
+        val eventJob = mountJob
+        val serialsToCancel = HashSet<String>().apply {
+            addAll(serialJobs.keys)
+            addAll(mountPaths.keys)
+            addAll(_deviceStates.value.keys)
+        }
+        serialsToCancel.forEach { serial ->
+            runCatching { NativeMtpBridge.cancelDeviceIo(serial) }
+                .onFailure { LinLogger.e("MtpProtocol", "Failed to cancel native I/O for $serial", it) }
+        }
+
+        eventJob?.cancel()
+        jobsToJoin.forEach { it.cancel() }
+        mountJob = null
+
+        // JNI mount/probe calls are synchronous inside their coroutines. Wait
+        // for those transactions to observe native cancellation before taking
+        // the final mount snapshot and exiting the JVM.
+        runBlocking(Dispatchers.IO) {
+            jobsToJoin.joinAll()
+            eventJob?.join()
+        }
+        serialJobs.clear()
+        mountingSerials.clear()
+        suppressedSerials.forEach { NativeMtpBridge.allowAutomaticDetection(it) }
+        suppressedSerials.clear()
+
+        // A disconnect may already have removed its path from mountPaths while
+        // native teardown is still running, so include paths retained in the
+        // Disconnecting state as well.
         val mountsToClose = HashMap(mountPaths)
         _deviceStates.value.forEach { (serial, state) ->
             val path = when (state) {
@@ -107,24 +143,8 @@ class MtpProtocol(
             if (path != null) mountsToClose.putIfAbsent(serial, path)
         }
 
-        // Stop native requests before cancelling Kotlin jobs. The native
-        // cancellation is queued on GVFS's GLib context and is safe to call
-        // while an index or read is in progress.
-        mountsToClose.keys.forEach { serial ->
-            runCatching { NativeMtpBridge.cancelDeviceIo(serial) }
-                .onFailure { LinLogger.e("MtpProtocol", "Failed to cancel native I/O for $serial", it) }
-        }
-
-        mountJob?.cancel()
-        mountJob = null
-        serialJobs.values.forEach { it.cancel() }
-        serialJobs.clear()
-        mountingSerials.clear()
-        suppressedSerials.forEach { NativeMtpBridge.allowAutomaticDetection(it) }
-        suppressedSerials.clear()
-
-        // stop() is called on application shutdown, so complete the native
-        // FUSE teardown synchronously before the JVM is allowed to exit.
+        // stop() runs on the shutdown worker, not the Compose event thread.
+        // Complete native FUSE teardown before allowing the JVM to exit.
         mountsToClose.forEach { (serial, mountDir) ->
             val unmounted = runCatching { NativeMtpBridge.unmountDevice(serial) }
                 .getOrElse {
@@ -406,6 +426,7 @@ class MtpProtocol(
     }
 
     private fun mountDevice(serial: String, manufacturer: String, model: String): Path? {
+        if (stopping) return null
         val name = getDeviceDisplayName(serial)
 
         if (!mountingSerials.add(serial)) {
@@ -415,6 +436,7 @@ class MtpProtocol(
         LinLogger.d("MtpProtocol", "$name: mounting serial=$serial")
 
         try {
+            if (stopping) return null
             val probeResult = NativeMtpBridge.probeDevice(serial)
             when (probeResult) {
                 MTP_OK -> Unit
@@ -486,6 +508,7 @@ class MtpProtocol(
                 }
             }
 
+            if (stopping) return null
             val mountDir = try {
                 createTempDirectory("lingallery-mtp-$serial")
             } catch (e: Exception) {
@@ -498,7 +521,27 @@ class MtpProtocol(
 
             NativeMtpBridge.registerMountPath(serial, mountDir)
 
-            var result = NativeMtpBridge.mountDevice(serial, mountDir)
+            if (stopping) {
+                NativeMtpBridge.clearMountPath(serial)
+                runCatching { Files.deleteIfExists(mountDir) }
+                NativeMtpBridge.setBufferedMode(false)
+                LinLogger.endBufferedMode()
+                return null
+            }
+
+            val result = NativeMtpBridge.mountDevice(serial, mountDir)
+
+            if (stopping) {
+                NativeMtpBridge.cancelDeviceIo(serial)
+                val unmounted = runCatching { NativeMtpBridge.unmountDevice(serial) }.getOrDefault(false)
+                runCatching { NativeMtpBridge.cleanupDevice(serial) }
+                NativeMtpBridge.clearMountPath(serial)
+                if (unmounted) runCatching { Files.deleteIfExists(mountDir) }
+                else LinLogger.e("MtpProtocol", "Shutdown could not confirm cleanup for in-flight mount $serial")
+                NativeMtpBridge.setBufferedMode(false)
+                LinLogger.endBufferedMode()
+                return null
+            }
 
             if (result != MTP_OK) {
                 NativeMtpBridge.clearMountPath(serial)
