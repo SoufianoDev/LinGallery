@@ -100,6 +100,10 @@ fn fuse_connection_id(mount_path: &Path) -> Option<u64> {
     std::fs::metadata(mount_path).ok().map(|metadata| metadata.dev())
 }
 
+fn parse_fuse_waiting_count(value: &str) -> Option<usize> {
+    value.trim().parse::<usize>().ok()
+}
+
 #[cfg(target_os = "linux")]
 fn abort_stalled_fuse_connection(connection_id: u64, serial: &str) -> bool {
     let connection = connection_id.to_string();
@@ -114,13 +118,11 @@ fn abort_stalled_fuse_connection(connection_id: u64, serial: &str) -> bool {
         let abort_path = directory.join("abort");
 
         let waiting = match std::fs::read_to_string(&waiting_path)
-            .and_then(|value| {
-                value.trim().parse::<usize>().map_err(|error| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, error)
-                })
-            }) {
-            Ok(waiting) => waiting,
-            Err(_) => continue,
+            .ok()
+            .and_then(|value| parse_fuse_waiting_count(&value))
+        {
+            Some(waiting) => waiting,
+            None => continue,
         };
 
         if waiting == 0 {
@@ -1941,6 +1943,15 @@ pub fn notify_device_error(env: &mut JNIEnv, serial: &str, message: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fuse_waiting_count_parses_kernel_counter_and_rejects_invalid_values() {
+        assert_eq!(super::parse_fuse_waiting_count("3\n"), Some(3));
+        assert_eq!(super::parse_fuse_waiting_count(" 0 "), Some(0));
+        assert_eq!(super::parse_fuse_waiting_count(""), None);
+        assert_eq!(super::parse_fuse_waiting_count("busy"), None);
+        assert_eq!(super::parse_fuse_waiting_count("-1"), None);
+    }
+
     #[test]
     fn fuse_conf_requires_an_uncommented_user_allow_other_directive() {
         assert!(super::fuse_conf_allows_allow_other(
