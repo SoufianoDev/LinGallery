@@ -274,6 +274,10 @@ class MtpProtocol(
             }
 
             is MtpEvent.DeviceDisconnected -> {
+                // Stop native GIO requests immediately. The UI disconnect grace
+                // period must not leave GVFS operations running against an
+                // MTP mount that the desktop may already be tearing down.
+                NativeMtpBridge.cancelDeviceIo(event.serial)
                 serialJobs.remove(event.serial)?.cancel()
                 val mountPath = event.mountPath ?: mountPaths[event.serial]
                 if (mountPath != null) {
