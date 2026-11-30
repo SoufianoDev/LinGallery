@@ -350,6 +350,7 @@ mod tests {
 
     #[test]
     fn enumerate_children_dispatches_gio_callbacks_on_the_default_context() {
+        use gio::prelude::*;
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let unique = SystemTime::now()
