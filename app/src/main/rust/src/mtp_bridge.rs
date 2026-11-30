@@ -57,17 +57,30 @@ fn mtp_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-fn gallery_fuse_config() -> Config {
+fn fuse_conf_allows_allow_other(contents: &str) -> bool {
+    contents.lines().any(|line| line.trim() == "user_allow_other")
+}
+
+fn auto_unmount_is_supported_for_current_user() -> bool {
+    // fusermount permits allow_other for root without user_allow_other.
+    if unsafe { libc::geteuid() } == 0 {
+        return true;
+    }
+
+    std::fs::read_to_string("/etc/fuse.conf")
+        .map(|contents| fuse_conf_allows_allow_other(&contents))
+        .unwrap_or(false)
+}
+
+fn gallery_fuse_config(enable_auto_unmount: bool) -> Config {
     let mut config = Config::default();
-    config.mount_options = vec![
-        MountOption::RO,
-        MountOption::NoExec,
-        MountOption::AutoUnmount,
-    ];
-    // AutoUnmount requires an allow-other ACL at the kernel mount layer.
-    // RootAndOwner preserves the intended access policy: only the mounting
-    // user and root can access this private read-only projection.
-    config.acl = fuser::SessionACL::RootAndOwner;
+    config.mount_options = vec![MountOption::RO, MountOption::NoExec];
+    if enable_auto_unmount {
+        config.mount_options.push(MountOption::AutoUnmount);
+        // RootAndOwner is enforced by fuser on top of the kernel's
+        // allow_other mount option. This preserves owner + root access only.
+        config.acl = fuser::SessionACL::RootAndOwner;
+    }
     config.n_threads = Some(4);
     config.clone_fd = false;
     config
@@ -1349,7 +1362,15 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         let fs = LazyGalleryFs::new_empty(mount_path.clone(), &root_entries, cancellable.clone());
         let shared = Arc::clone(&fs.inner.shared);
 
-        let config = gallery_fuse_config();
+        let auto_unmount_enabled = auto_unmount_is_supported_for_current_user();
+        if !auto_unmount_enabled {
+            lin_log!(
+                crate::lin_logger::LEVEL_WARN,
+                "mtp_bridge",
+                "FUSE auto_unmount is disabled because /etc/fuse.conf does not enable user_allow_other"
+            );
+        }
+        let config = gallery_fuse_config(auto_unmount_enabled);
 
         let background = match fuser::Session::new(fs, &mount_path, &config)
             .and_then(|session| session.spawn())
@@ -1681,15 +1702,30 @@ pub fn notify_device_error(env: &mut JNIEnv, serial: &str, message: &str) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn gallery_fuse_config_auto_unmounts_without_opening_access_to_all_users() {
-        let config = super::gallery_fuse_config();
+    fn fuse_conf_requires_an_uncommented_user_allow_other_directive() {
+        assert!(super::fuse_conf_allows_allow_other(
+            "# user_allow_other\nuser_allow_other\n"
+        ));
+        assert!(!super::fuse_conf_allows_allow_other(
+            "# user_allow_other\n# mount_max = 1000\n"
+        ));
+    }
 
-        assert!(config.mount_options.contains(&MountOption::RO));
-        assert!(config.mount_options.contains(&MountOption::NoExec));
-        assert!(config.mount_options.contains(&MountOption::AutoUnmount));
-        assert_eq!(config.acl, fuser::SessionACL::RootAndOwner);
-        assert_eq!(config.n_threads, Some(4));
-        assert!(!config.clone_fd);
+    #[test]
+    fn gallery_fuse_config_enables_auto_unmount_only_when_permitted() {
+        let enabled = super::gallery_fuse_config(true);
+        assert!(enabled.mount_options.contains(&MountOption::RO));
+        assert!(enabled.mount_options.contains(&MountOption::NoExec));
+        assert!(enabled.mount_options.contains(&MountOption::AutoUnmount));
+        assert_eq!(enabled.acl, fuser::SessionACL::RootAndOwner);
+        assert_eq!(enabled.n_threads, Some(4));
+        assert!(!enabled.clone_fd);
+
+        let fallback = super::gallery_fuse_config(false);
+        assert!(fallback.mount_options.contains(&MountOption::RO));
+        assert!(fallback.mount_options.contains(&MountOption::NoExec));
+        assert!(!fallback.mount_options.contains(&MountOption::AutoUnmount));
+        assert_eq!(fallback.acl, fuser::SessionACL::Owner);
     }
 
     #[test]
