@@ -1314,9 +1314,7 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
     // not only the later PITS indexing phase.
     let mount_lock = fuse_unmount_lock(&serial);
     {
-        let _guard = mount_lock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _guard = mount_lock.lock().unwrap_or_else(|error| error.into_inner());
         FUSE_UNMOUNT_RESULTS
             .lock()
             .unwrap_or_else(|error| error.into_inner())
