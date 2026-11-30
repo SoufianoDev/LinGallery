@@ -97,7 +97,9 @@ fn fuse_connection_id(mount_path: &Path) -> Option<u64> {
 
     // For FUSE mounts Linux exposes the connection number as st_dev on the
     // mounted directory. This ties the fusectl operation to this exact mount.
-    std::fs::metadata(mount_path).ok().map(|metadata| metadata.dev())
+    std::fs::metadata(mount_path)
+        .ok()
+        .map(|metadata| metadata.dev())
 }
 
 fn parse_fuse_waiting_count(value: &str) -> Option<usize> {
