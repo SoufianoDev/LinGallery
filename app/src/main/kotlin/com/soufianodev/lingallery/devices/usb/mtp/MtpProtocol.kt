@@ -699,10 +699,21 @@ class MtpProtocol(
         scope.launch {
             val mountDir = mountPaths.remove(serial)
 
-            withContext(Dispatchers.IO) {
-                NativeMtpBridge.unmountDevice(serial)
+            val unmounted = withContext(Dispatchers.IO) {
+                val result = NativeMtpBridge.unmountDevice(serial)
                 NativeMtpBridge.cleanupDevice(serial)
-                if (mountDir != null) try { Files.deleteIfExists(mountDir) } catch (_: Exception) {}
+                result
+            }
+
+            if (unmounted && mountDir != null) {
+                NativeMtpBridge.clearMountPath(serial)
+                runCatching { Files.deleteIfExists(mountDir) }
+                    .onFailure { LinLogger.w("MtpProtocol", "Could not remove mount directory $mountDir: ${it.message}") }
+            } else if (!unmounted) {
+                LinLogger.e(
+                    "MtpProtocol",
+                    "FUSE unmount was not confirmed after disconnect for $serial; preserving mount directory $mountDir"
+                )
             }
 
             _deviceStates.value = _deviceStates.value.toMutableMap().also { it.remove(serial) }
