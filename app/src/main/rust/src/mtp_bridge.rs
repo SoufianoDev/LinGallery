@@ -1451,20 +1451,12 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
     // Stop PITS and cancel every in-flight GIO request as soon as USB removal
     // is detected. Keep the entries registered until nativeUnmountDevice so
     // the later teardown remains idempotent and owns map cleanup.
-    let cancelled = CANCEL_FLAGS
-        .lock()
-        .unwrap()
-        .get(&serial)
-        .cloned();
+    let cancelled = CANCEL_FLAGS.lock().unwrap().get(&serial).cloned();
     if let Some(cancelled) = cancelled {
         cancelled.store(true, Ordering::Relaxed);
     }
 
-    let cancellable = GIO_CANCELLABLES
-        .lock()
-        .unwrap()
-        .get(&serial)
-        .cloned();
+    let cancellable = GIO_CANCELLABLES.lock().unwrap().get(&serial).cloned();
     if let Some(cancellable) = cancellable {
         cancellable.cancel();
     }

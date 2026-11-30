@@ -196,7 +196,9 @@ struct PendingDirectoryEnumeration {
 impl PendingDirectoryEnumeration {
     fn request_next_batch(self) {
         if self.cancellable.is_cancelled() {
-            self.finish(Err("GVFS MTP directory enumeration was cancelled".to_string()));
+            self.finish(Err(
+                "GVFS MTP directory enumeration was cancelled".to_string()
+            ));
             return;
         }
 
@@ -212,7 +214,7 @@ impl PendingDirectoryEnumeration {
                     let mut state = self;
                     if state.cancellable.is_cancelled() {
                         state.finish(Err(
-                            "GVFS MTP directory enumeration was cancelled".to_string(),
+                            "GVFS MTP directory enumeration was cancelled".to_string()
                         ));
                         return;
                     }
@@ -306,7 +308,7 @@ pub fn enumerate_children(uri: &str, cancellable: &gio::Cancellable) -> Result<V
                     };
                     if state.cancellable.is_cancelled() {
                         state.finish(Err(
-                            "GVFS MTP directory enumeration was cancelled".to_string(),
+                            "GVFS MTP directory enumeration was cancelled".to_string()
                         ));
                     } else {
                         state.request_next_batch();
