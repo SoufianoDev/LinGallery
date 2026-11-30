@@ -349,6 +349,31 @@ mod tests {
     }
 
     #[test]
+    fn enumerate_children_dispatches_gio_callbacks_on_the_default_context() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after UNIX_EPOCH")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "lingallery-gio-enumeration-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).expect("temporary directory should be created");
+        std::fs::write(directory.join("sample.jpg"), b"fixture")
+            .expect("fixture file should be created");
+
+        let uri = gio::File::for_path(&directory).uri().to_string();
+        let result = super::enumerate_children(&uri, &gio::Cancellable::new());
+
+        let _ = std::fs::remove_dir_all(&directory);
+        let entries = result.expect("GIO should enumerate the temporary directory");
+
+        assert!(entries.iter().any(|entry| entry.name == "sample.jpg"));
+    }
+
+    #[test]
     fn gvfs_host_matching_is_exact() {
         let candidates = vec!["usb-device-serial".to_string(), "[usb:001,007]".to_string()];
         assert!(super::host_matches(&candidates, "usb-device-serial"));
