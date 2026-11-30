@@ -69,6 +69,10 @@ fn poll_once() {
     for (serial, _prev) in &previous {
         if !current.contains_key(serial) {
             FAST_POLL_COUNTER.lock().unwrap().remove(serial);
+            // Cancel native PITS/GVFS work before forwarding the event through
+            // JNI and Kotlin's event flow. This avoids waiting for UI dispatch
+            // before stopping I/O against a device that is already gone.
+            mtp_bridge::cancel_device_io(serial);
             if let Some(vm) = mtp_bridge::JAVA_VM.lock().unwrap().as_ref() {
                 let _ = with_jni_env(vm, |env| {
                     mtp_bridge::notify_device_disconnected(env, serial);
@@ -88,6 +92,7 @@ fn poll_once() {
         // If re-enumeration on a different port, emit disconnect first
         if is_re_enum {
             FAST_POLL_COUNTER.lock().unwrap().remove(serial);
+            mtp_bridge::cancel_device_io(serial);
             if let Some(vm) = mtp_bridge::JAVA_VM.lock().unwrap().as_ref() {
                 let _ = with_jni_env(vm, |env| {
                     mtp_bridge::notify_device_disconnected(env, serial);
