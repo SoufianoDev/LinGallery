@@ -153,14 +153,45 @@ fn cancel_device_io_for_serial(serial: &str, remove_tracking: bool) {
     }
 }
 
+fn fuse_unmount_lock(serial: &str) -> Arc<Mutex<()>> {
+    let mut locks = FUSE_UNMOUNT_LOCKS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    Arc::clone(
+        locks
+            .entry(serial.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
 pub fn unmount_device(serial: &str) -> bool {
+    // Serialize all teardown entry points for a device. A disconnect callback
+    // and application shutdown can race; the second caller must wait for the
+    // first teardown instead of mistaking an already-removed map entry for a
+    // completed unmount.
+    let unmount_lock = fuse_unmount_lock(serial);
+    let _guard = unmount_lock
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+
     cancel_device_io_for_serial(serial, true);
 
     let entry = MOUNTS.lock().unwrap().remove(serial);
-    match entry {
+    let result = match entry {
         Some(mount) => unmount_gallery_session(mount._session, serial),
-        None => false,
-    }
+        None => FUSE_UNMOUNT_RESULTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(serial)
+            .copied()
+            .unwrap_or(true),
+    };
+
+    FUSE_UNMOUNT_RESULTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(serial.to_string(), result);
+    result
 }
 
 fn mtp_io_sem() -> &'static Semaphore {
@@ -455,6 +486,12 @@ pub static JAVA_VM: std::sync::LazyLock<Mutex<Option<Arc<JavaVM>>>> =
     std::sync::LazyLock::new(|| Mutex::new(None));
 
 pub static MOUNTS: std::sync::LazyLock<Mutex<HashMap<String, MountEntry>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static FUSE_UNMOUNT_LOCKS: std::sync::LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static FUSE_UNMOUNT_RESULTS: std::sync::LazyLock<Mutex<HashMap<String, bool>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static CANCEL_FLAGS: std::sync::LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> =
@@ -1390,6 +1427,15 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
             }
         };
 
+        let unmount_lock = fuse_unmount_lock(&serial);
+        let _unmount_guard = unmount_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        FUSE_UNMOUNT_RESULTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&serial);
+
         MOUNTS.lock().unwrap().insert(
             serial.clone(),
             MountEntry {
@@ -1602,22 +1648,20 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         Err(_) => return 0,
     };
 
-    cancel_device_io_for_serial(&serial, true);
-    let entry = MOUNTS.lock().unwrap().remove(&serial);
-    let bytes_freed = match entry {
-        Some(entry) => {
-            if !unmount_gallery_session(entry._session, &serial) {
-                lin_log!(
-                    crate::lin_logger::LEVEL_ERROR,
-                    "mtp_bridge",
-                    "Cleanup for {} is continuing after an unsuccessful FUSE teardown",
-                    serial
-                );
-            }
-            entry.image_index_tsv.len() as jlong
-        }
-        None => 0,
-    };
+    let bytes_freed = MOUNTS
+        .lock()
+        .unwrap()
+        .get(&serial)
+        .map(|entry| entry.image_index_tsv.len() as jlong)
+        .unwrap_or(0);
+    if !unmount_device(&serial) {
+        lin_log!(
+            crate::lin_logger::LEVEL_ERROR,
+            "mtp_bridge",
+            "Cleanup for {} could not confirm FUSE teardown",
+            serial
+        );
+    }
     tracing::info!("Cleanup for {}: {} bytes freed", serial, bytes_freed);
     let json = serde_json::json!({ "serial": serial, "bytes_freed": bytes_freed });
     call_mtp_callback(
