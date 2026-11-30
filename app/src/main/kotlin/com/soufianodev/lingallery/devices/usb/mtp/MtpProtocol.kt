@@ -92,6 +92,29 @@ class MtpProtocol(
     }
 
     override fun stop() {
+        // Snapshot both published mounts and disconnecting devices. A
+        // disconnect may already have removed its path from mountPaths while
+        // its asynchronous native teardown is still in progress.
+        val mountsToClose = HashMap(mountPaths)
+        _deviceStates.value.forEach { (serial, state) ->
+            val path = when (state) {
+                is MtpDeviceState.Connected -> state.mountPath
+                is MtpDeviceState.Ready -> state.mountPath
+                is MtpDeviceState.IndexFailed -> state.mountPath
+                is MtpDeviceState.Disconnecting -> state.mountPath
+                else -> null
+            }
+            if (path != null) mountsToClose.putIfAbsent(serial, path)
+        }
+
+        // Stop native requests before cancelling Kotlin jobs. The native
+        // cancellation is queued on GVFS's GLib context and is safe to call
+        // while an index or read is in progress.
+        mountsToClose.keys.forEach { serial ->
+            runCatching { NativeMtpBridge.cancelDeviceIo(serial) }
+                .onFailure { LinLogger.e("MtpProtocol", "Failed to cancel native I/O for $serial", it) }
+        }
+
         mountJob?.cancel()
         mountJob = null
         serialJobs.values.forEach { it.cancel() }
@@ -99,6 +122,31 @@ class MtpProtocol(
         mountingSerials.clear()
         suppressedSerials.forEach { NativeMtpBridge.allowAutomaticDetection(it) }
         suppressedSerials.clear()
+
+        // stop() is called on application shutdown, so complete the native
+        // FUSE teardown synchronously before the JVM is allowed to exit.
+        mountsToClose.forEach { (serial, mountDir) ->
+            val unmounted = runCatching { NativeMtpBridge.unmountDevice(serial) }
+                .getOrElse {
+                    LinLogger.e("MtpProtocol", "Native FUSE unmount failed for $serial", it)
+                    false
+                }
+            runCatching { NativeMtpBridge.cleanupDevice(serial) }
+                .onFailure { LinLogger.e("MtpProtocol", "Native cleanup failed for $serial", it) }
+
+            if (unmounted) {
+                mountPaths.remove(serial, mountDir)
+                NativeMtpBridge.clearMountPath(serial)
+                runCatching { Files.deleteIfExists(mountDir) }
+                    .onFailure { LinLogger.w("MtpProtocol", "Could not remove mount directory $mountDir: ${it.message}") }
+            } else {
+                LinLogger.e(
+                    "MtpProtocol",
+                    "FUSE unmount was not confirmed for $serial; preserving mount directory $mountDir"
+                )
+            }
+        }
+
         NativeMtpBridge.setBufferedMode(false)
         LinLogger.endBufferedMode()
         _deviceStates.value = emptyMap()
