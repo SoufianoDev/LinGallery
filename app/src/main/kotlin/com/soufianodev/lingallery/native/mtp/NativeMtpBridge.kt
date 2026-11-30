@@ -35,6 +35,7 @@ object NativeMtpBridge {
     private external fun nativeListIndexedImages(serial: String): String
     private external fun nativeGetIndexMetrics(serial: String): String
     private external fun nativeGetMountInfo(serial: String): String
+    private external fun nativeCancelDeviceIo(serial: String)
     private external fun nativeUnmountDevice(serial: String): Boolean
     private external fun nativeCleanupDevice(serial: String): Long
 
@@ -60,6 +61,9 @@ object NativeMtpBridge {
         if (NativeLibLoader.isAvailable) nativeGetMountInfo(serial) else ""
     fun getIndexMetrics(serial: String): String =
         if (NativeLibLoader.isAvailable) nativeGetIndexMetrics(serial) else ""
+    fun cancelDeviceIo(serial: String) {
+        if (NativeLibLoader.isAvailable) nativeCancelDeviceIo(serial)
+    }
     fun unmountDevice(serial: String): Boolean =
         if (NativeLibLoader.isAvailable) nativeUnmountDevice(serial) else false
     fun cleanupDevice(serial: String): Long =
