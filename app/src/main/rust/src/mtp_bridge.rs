@@ -1306,7 +1306,32 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         Err(_) => return MTP_ERR_GENERIC,
     };
 
-    mtp_runtime().block_on(async {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancellable = gio::Cancellable::new();
+
+    // Register cancellation before discovery and root enumeration. Application
+    // shutdown or USB removal can now interrupt the entire mount transaction,
+    // not only the later PITS indexing phase.
+    let mount_lock = fuse_unmount_lock(&serial);
+    {
+        let _guard = mount_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        FUSE_UNMOUNT_RESULTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&serial);
+        CANCEL_FLAGS
+            .lock()
+            .unwrap()
+            .insert(serial.clone(), Arc::clone(&cancelled));
+        GIO_CANCELLABLES
+            .lock()
+            .unwrap()
+            .insert(serial.clone(), cancellable.clone());
+    }
+
+    let result = mtp_runtime().block_on(async {
         let provider = match GvfsMtpDevice::discover(&serial).await {
             Ok(provider) => provider,
             Err(error) => {
@@ -1325,6 +1350,10 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
             }
         };
 
+        if cancelled.load(Ordering::Relaxed) || cancellable.is_cancelled() {
+            return MTP_ERR_GENERIC;
+        }
+
         lin_log!(
             crate::lin_logger::LEVEL_DEBUG,
             "mtp_bridge",
@@ -1332,7 +1361,6 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
             serial,
             provider.root_uri
         );
-        let cancellable = gio::Cancellable::new();
         let root_entries = match tokio::time::timeout(
             MTP_ROOT_ENUMERATION_TIMEOUT,
             enumerate_directory(
@@ -1380,6 +1408,10 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
                 return MTP_ERR_TIMEOUT;
             }
         };
+        if cancelled.load(Ordering::Relaxed) || cancellable.is_cancelled() {
+            return MTP_ERR_GENERIC;
+        }
+
         let storages: Vec<StorageRoot> = root_entries
             .iter()
             .filter(|entry| entry.is_dir)
@@ -1397,6 +1429,10 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         } else {
             provider.display_name.clone()
         };
+
+        if cancelled.load(Ordering::Relaxed) || cancellable.is_cancelled() {
+            return MTP_ERR_GENERIC;
+        }
 
         let fs = LazyGalleryFs::new_empty(mount_path.clone(), &root_entries, cancellable.clone());
         let shared = Arc::clone(&fs.inner.shared);
@@ -1436,6 +1472,23 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
             .unwrap_or_else(|error| error.into_inner())
             .remove(&serial);
 
+        // Serialize publication of the newly created session with teardown.
+        // If disconnect/shutdown won the race while Session::spawn was running,
+        // dispose this session here instead of publishing a mount after cleanup.
+        let mount_lock = fuse_unmount_lock(&serial);
+        let mount_guard = mount_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if cancelled.load(Ordering::Relaxed) || cancellable.is_cancelled() {
+            drop(mount_guard);
+            let _ = unmount_gallery_session(Some(background), &serial);
+            return MTP_ERR_GENERIC;
+        }
+
+        FUSE_UNMOUNT_RESULTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&serial);
         MOUNTS.lock().unwrap().insert(
             serial.clone(),
             MountEntry {
@@ -1447,16 +1500,7 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
                 index_state: IndexState::Building,
             },
         );
-
-        let cancelled = Arc::new(AtomicBool::new(false));
-        CANCEL_FLAGS
-            .lock()
-            .unwrap()
-            .insert(serial.clone(), Arc::clone(&cancelled));
-        GIO_CANCELLABLES
-            .lock()
-            .unwrap()
-            .insert(serial.clone(), cancellable.clone());
+        drop(mount_guard);
 
         let (fuse_tx, fuse_rx) = mpsc::sync_channel::<Vec<ImageRecord>>(32);
         let fuse_path = mount_path.clone();
@@ -1494,7 +1538,12 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
             serial
         );
         MTP_OK
-    })
+    });
+
+    if result != MTP_OK {
+        cancel_device_io_for_serial(&serial, true);
+    }
+    result
 }
 
 pub(crate) fn with_jni_env<F, R>(vm: &JavaVM, f: F) -> Result<R, jni::errors::Error>
