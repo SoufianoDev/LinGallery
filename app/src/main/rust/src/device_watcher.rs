@@ -115,7 +115,17 @@ fn poll_once() {
             if mount_stale {
                 lin_log!(crate::lin_logger::LEVEL_WARN, "device_watcher",
                     "Mount for {} is stale (path gone) — reconnecting", serial);
-                mtp_bridge::MOUNTS.lock().unwrap().remove(serial);
+                // Do not drop a live BackgroundSession directly here.
+                // Route stale cleanup through the same cancellation and
+                // unmount-and-join path used by an explicit disconnect.
+                if !mtp_bridge::unmount_device(serial) {
+                    lin_log!(
+                        crate::lin_logger::LEVEL_WARN,
+                        "device_watcher",
+                        "Stale FUSE session for {} was not fully unmounted",
+                        serial
+                    );
+                }
             }
 
             // Device is known but not mounted (or stale mount).
