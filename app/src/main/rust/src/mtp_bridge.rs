@@ -468,7 +468,23 @@ async fn enumerate_directory(
     uri: String,
     cancellable: gio::Cancellable,
 ) -> Result<Vec<GvfsEntry>, String> {
-    provider.enumerate(uri, cancellable).await
+    let started = Instant::now();
+    let result = provider.enumerate(uri.clone(), cancellable).await;
+    let elapsed = started.elapsed();
+
+    if elapsed >= Duration::from_millis(250) {
+        let entry_count = result.as_ref().map(|entries| entries.len()).unwrap_or(0);
+        lin_log!(
+            crate::lin_logger::LEVEL_DEBUG,
+            "mtp_bridge",
+            "GVFS directory enumeration took {} ({} entries): {}",
+            crate::lin_logger::format_duration(elapsed.as_millis() as u64),
+            entry_count,
+            uri
+        );
+    }
+
+    result
 }
 async fn pits_index_storage(
     provider: Arc<dyn DirectoryProvider>,
@@ -1419,6 +1435,46 @@ fn call_mtp_callback(env: &mut JNIEnv, method: &str, serial: &str, json: &str) {
     ) {
         log_and_clear_jni_exception(env, &format!("{} {}", method, serial), error);
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridge_nativeCancelDeviceIo(
+    mut env: JNIEnv,
+    _class: JClass,
+    serial_jstr: JString,
+) {
+    let serial: String = match env.get_string(&serial_jstr) {
+        Ok(value) => value.into(),
+        Err(_) => return,
+    };
+
+    // Stop PITS and cancel every in-flight GIO request as soon as USB removal
+    // is detected. Keep the entries registered until nativeUnmountDevice so
+    // the later teardown remains idempotent and owns map cleanup.
+    let cancelled = CANCEL_FLAGS
+        .lock()
+        .unwrap()
+        .get(&serial)
+        .cloned();
+    if let Some(cancelled) = cancelled {
+        cancelled.store(true, Ordering::Relaxed);
+    }
+
+    let cancellable = GIO_CANCELLABLES
+        .lock()
+        .unwrap()
+        .get(&serial)
+        .cloned();
+    if let Some(cancellable) = cancellable {
+        cancellable.cancel();
+    }
+
+    lin_log!(
+        crate::lin_logger::LEVEL_DEBUG,
+        "mtp_bridge",
+        "Cancelled active GVFS I/O for disconnected device {}",
+        serial
+    );
 }
 
 #[no_mangle]
