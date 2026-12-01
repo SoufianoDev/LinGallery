@@ -1945,7 +1945,11 @@ pub fn notify_device_error(env: &mut JNIEnv, serial: &str, message: &str) {
 mod tests {
     #[test]
     fn mount_transaction_registry_tracks_unpublished_transactions() {
-        let serial = format!("__lingallery_test_{}_{}", std::process::id(), std::thread::current().name().unwrap_or("test"));
+        let serial = format!(
+            "__lingallery_test_{}_{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        );
         assert!(!super::has_active_mount_transaction(&serial));
 
         super::CANCEL_FLAGS
