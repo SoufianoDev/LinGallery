@@ -111,8 +111,8 @@ fn escape_mountinfo_path(path: &Path) -> String {
         match character {
             ' ' => escaped.push_str("\\040"),
             '\\' => escaped.push_str("\\134"),
-            '\\t' => escaped.push_str("\\011"),
-            '\\n' => escaped.push_str("\\012"),
+            '\t' => escaped.push_str("\\011"),
+            '\n' => escaped.push_str("\\012"),
             character => escaped.push(character),
         }
     }
