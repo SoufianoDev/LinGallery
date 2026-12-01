@@ -352,10 +352,24 @@ pub fn unmount_device(serial: &str) -> bool {
     result
 }
 
-fn mtp_io_sem() -> &'static Semaphore {
+fn mtp_io_sem() -> &'static Arc<Semaphore> {
     use std::sync::OnceLock;
-    static SEM: OnceLock<Semaphore> = OnceLock::new();
-    SEM.get_or_init(|| Semaphore::new(4))
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(4)))
+}
+
+fn spawn_mtp_blocking<F, T>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    operation: F,
+) -> tokio::task::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        operation()
+    })
 }
 
 #[derive(Clone)]
@@ -752,14 +766,16 @@ struct GvfsProvider;
 impl DirectoryProvider for GvfsProvider {
     fn enumerate(&self, uri: String, cancellable: gio::Cancellable) -> DirectoryFuture<'_> {
         Box::pin(async move {
-            let _permit = mtp_io_sem()
-                .acquire()
+            let permit = Arc::clone(mtp_io_sem())
+                .acquire_owned()
                 .await
                 .map_err(|error| format!("MTP I/O limiter closed: {error}"))?;
-            tokio::task::spawn_blocking(move || gvfs_mtp::enumerate_children(&uri, &cancellable))
-                .await
-                .map_err(|error| format!("GIO worker failed: {error}"))?
-                .map_err(|error| error.to_string())
+            spawn_mtp_blocking(permit, move || {
+                gvfs_mtp::enumerate_children(&uri, &cancellable)
+            })
+            .await
+            .map_err(|error| format!("GIO worker failed: {error}"))?
+            .map_err(|error| error.to_string())
         })
     }
 }
@@ -1234,17 +1250,20 @@ impl Filesystem for LazyGalleryFs {
         let length = (entry.size - offset).min(u64::from(size)) as usize;
         let cancellable = self.inner.cancellable.clone();
         mtp_runtime().spawn(async move {
-            let permit =
-                match tokio::time::timeout(Duration::from_secs(30), mtp_io_sem().acquire()).await {
-                    Ok(Ok(permit)) => permit,
-                    _ => return reply.error(Errno::ETIMEDOUT),
-                };
+            let permit = match tokio::time::timeout(
+                Duration::from_secs(30),
+                Arc::clone(mtp_io_sem()).acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => permit,
+                _ => return reply.error(Errno::ETIMEDOUT),
+            };
             let started = Instant::now();
-            let result = tokio::task::spawn_blocking(move || {
+            let result = spawn_mtp_blocking(permit, move || {
                 gvfs_mtp::read_range(&uri, offset, length, &cancellable)
             })
             .await;
-            drop(permit);
 
             match result {
                 Ok(Ok(data)) => {
@@ -1964,6 +1983,30 @@ mod tests {
             .unwrap_or_else(|error| error.into_inner())
             .remove(&serial);
         assert!(!super::has_active_mount_transaction(&serial));
+    }
+
+    #[test]
+    fn blocking_mtp_worker_holds_semaphore_permit_until_operation_finishes() {
+        let semaphore = Arc::new(Semaphore::new(1));
+
+        mtp_runtime().block_on(async {
+            let permit = Arc::clone(&semaphore).acquire_owned().await.unwrap();
+            let (started_sender, started_receiver) = mpsc::sync_channel(1);
+            let (release_sender, release_receiver) = mpsc::sync_channel(1);
+            let worker = super::spawn_mtp_blocking(permit, move || {
+                started_sender.send(()).unwrap();
+                let _ = release_receiver.recv();
+            });
+
+            started_receiver
+                .recv_timeout(Duration::from_secs(2))
+                .expect("blocking operation should start");
+            assert!(Arc::clone(&semaphore).try_acquire_owned().is_err());
+
+            release_sender.send(()).unwrap();
+            worker.await.unwrap();
+            assert!(Arc::clone(&semaphore).try_acquire_owned().is_ok());
+        });
     }
 
     #[test]
