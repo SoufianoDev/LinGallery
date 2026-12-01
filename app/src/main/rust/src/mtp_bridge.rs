@@ -137,16 +137,12 @@ fn is_lingallery_mountinfo_entry(
         && fields.get(separator + 2).copied() == Some(expected_source)
 }
 
-fn is_lingallery_mountinfo(
-    contents: &str,
-    mount_path: &Path,
-    serial: &str,
-) -> bool {
+fn is_lingallery_mountinfo(contents: &str, mount_path: &Path, serial: &str) -> bool {
     let expected_mount_path = escape_mountinfo_path(mount_path);
     let expected_source = gallery_fuse_source(serial);
-    contents.lines().any(|line| {
-        is_lingallery_mountinfo_entry(line, &expected_mount_path, &expected_source)
-    })
+    contents
+        .lines()
+        .any(|line| is_lingallery_mountinfo_entry(line, &expected_mount_path, &expected_source))
 }
 
 #[cfg(target_os = "linux")]
@@ -2134,9 +2130,11 @@ mod tests {
     #[test]
     fn gallery_fuse_config_enables_auto_unmount_only_when_permitted() {
         let enabled = super::gallery_fuse_config(true, "R58X408CGHD");
-        assert!(enabled.mount_options.contains(&MountOption::FSName(
-            super::gallery_fuse_source("R58X408CGHD")
-        )));
+        assert!(enabled
+            .mount_options
+            .contains(&MountOption::FSName(super::gallery_fuse_source(
+                "R58X408CGHD"
+            ))));
         assert!(enabled
             .mount_options
             .contains(&MountOption::Subtype("lingallery".to_string())));
