@@ -654,8 +654,9 @@ class MtpProtocol(
     override fun cancelConnection(deviceId: String) {
         LinLogger.i("MtpProtocol", "cancelConnection: $deviceId")
         suppressAutomaticDetection(deviceId)
-        serialJobs.remove(deviceId)?.cancel()
-        mountingSerials.remove(deviceId)
+        runCatching { NativeMtpBridge.cancelDeviceIo(deviceId) }
+            .onFailure { LinLogger.e("MtpProtocol", "Failed to cancel native I/O for $deviceId", it) }
+        serialJobs[deviceId]?.cancel()
     }
 
     override fun establishConnection(deviceId: String) {
