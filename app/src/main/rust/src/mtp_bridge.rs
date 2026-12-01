@@ -138,7 +138,10 @@ fn is_lingallery_mountinfo_entry(
     expected_device: u64,
 ) -> bool {
     let fields: Vec<&str> = line.split_whitespace().collect();
-    if fields.get(2).and_then(|value| parse_mountinfo_device(value)) != Some(expected_device)
+    if fields
+        .get(2)
+        .and_then(|value| parse_mountinfo_device(value))
+        != Some(expected_device)
         || fields.get(4).copied() != Some(expected_mount_path)
     {
         return false;
@@ -2124,12 +2127,8 @@ mod tests {
             51
         ));
 
-        let other_device = super::is_lingallery_mountinfo(
-            &matching,
-            mount_path,
-            "OTHER_SERIAL",
-            51,
-        );
+        let other_device =
+            super::is_lingallery_mountinfo(&matching, mount_path, "OTHER_SERIAL", 51);
         assert!(!other_device);
 
         let other_mount_path = Path::new("/tmp/another-mount");
@@ -2152,7 +2151,10 @@ mod tests {
     fn mountinfo_device_numbers_match_linux_stat_encoding() {
         assert_eq!(super::parse_mountinfo_device("0:51"), Some(51));
         assert_eq!(super::parse_mountinfo_device("8:1"), Some(2049));
-        assert_eq!(super::parse_mountinfo_device("259:65535"), Some(267_453_439));
+        assert_eq!(
+            super::parse_mountinfo_device("259:65535"),
+            Some(267_453_439)
+        );
         assert_eq!(super::parse_mountinfo_device("bad"), None);
         assert_eq!(super::parse_mountinfo_device("4096:1"), None);
         assert_eq!(super::parse_mountinfo_device("8:1048576"), None);
