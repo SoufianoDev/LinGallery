@@ -74,9 +74,23 @@ fn auto_unmount_is_supported_for_current_user() -> bool {
         .unwrap_or(false)
 }
 
-fn gallery_fuse_config(enable_auto_unmount: bool) -> Config {
+fn gallery_fuse_source(serial: &str) -> String {
+    let encoded = serial
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("lingallery-{encoded}")
+}
+
+fn gallery_fuse_config(enable_auto_unmount: bool, serial: &str) -> Config {
     let mut config = Config::default();
-    config.mount_options = vec![MountOption::RO, MountOption::NoExec];
+    config.mount_options = vec![
+        MountOption::FSName(gallery_fuse_source(serial)),
+        MountOption::Subtype("lingallery".to_string()),
+        MountOption::RO,
+        MountOption::NoExec,
+    ];
     if enable_auto_unmount {
         config.mount_options.push(MountOption::AutoUnmount);
         // RootAndOwner is enforced by fuser on top of the kernel's
@@ -91,12 +105,59 @@ fn gallery_fuse_config(enable_auto_unmount: bool) -> Config {
 const FUSE_UNMOUNT_GRACE: Duration = Duration::from_secs(2);
 const FUSE_ABORT_JOIN_GRACE: Duration = Duration::from_secs(5);
 
+fn escape_mountinfo_path(path: &Path) -> String {
+    let mut escaped = String::new();
+    for character in path.to_string_lossy().chars() {
+        match character {
+            ' ' => escaped.push_str("\\040"),
+            '\\' => escaped.push_str("\\134"),
+            '\\t' => escaped.push_str("\\011"),
+            '\\n' => escaped.push_str("\\012"),
+            character => escaped.push(character),
+        }
+    }
+    escaped
+}
+
+fn is_lingallery_mountinfo_entry(
+    line: &str,
+    expected_mount_path: &str,
+    expected_source: &str,
+) -> bool {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.get(4).copied() != Some(expected_mount_path) {
+        return false;
+    }
+
+    let Some(separator) = fields.iter().position(|field| *field == "-") else {
+        return false;
+    };
+
+    fields.get(separator + 1).copied() == Some("fuse.lingallery")
+        && fields.get(separator + 2).copied() == Some(expected_source)
+}
+
+fn is_lingallery_mountinfo(
+    contents: &str,
+    mount_path: &Path,
+    serial: &str,
+) -> bool {
+    let expected_mount_path = escape_mountinfo_path(mount_path);
+    let expected_source = gallery_fuse_source(serial);
+    contents.lines().any(|line| {
+        is_lingallery_mountinfo_entry(line, &expected_mount_path, &expected_source)
+    })
+}
+
 #[cfg(target_os = "linux")]
-fn fuse_connection_id(mount_path: &Path) -> Option<u64> {
+fn fuse_connection_id(mount_path: &Path, serial: &str) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
 
-    // For FUSE mounts Linux exposes the connection number as st_dev on the
-    // mounted directory. This ties the fusectl operation to this exact mount.
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    if !is_lingallery_mountinfo(&mountinfo, mount_path, serial) {
+        return None;
+    }
+
     std::fs::metadata(mount_path)
         .ok()
         .map(|metadata| metadata.dev())
@@ -169,7 +230,7 @@ fn unmount_gallery_session(
     };
 
     #[cfg(target_os = "linux")]
-    let connection_id = fuse_connection_id(mount_path);
+    let connection_id = fuse_connection_id(mount_path, serial);
 
     let (sender, receiver) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -1620,7 +1681,7 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
                 "FUSE auto_unmount is disabled because /etc/fuse.conf does not enable user_allow_other"
             );
         }
-        let config = gallery_fuse_config(auto_unmount_enabled);
+        let config = gallery_fuse_config(auto_unmount_enabled, &serial);
 
         let background = match fuser::Session::new(fs, &mount_path, &config)
             .and_then(|session| session.spawn())
@@ -2019,6 +2080,48 @@ mod tests {
     }
 
     #[test]
+    fn fuse_connection_lookup_requires_the_owned_lingallery_mount() {
+        let mount_path = Path::new("/tmp/lingallery-mtp-R58X408CGHD-test");
+        let source = super::gallery_fuse_source("R58X408CGHD");
+        let matching = format!(
+            "42 25 0:51 / {} rw,nosuid,nodev - fuse.lingallery {} rw,user_id=1000,group_id=1000",
+            super::escape_mountinfo_path(mount_path),
+            source
+        );
+        assert!(super::is_lingallery_mountinfo(
+            &matching,
+            mount_path,
+            "R58X408CGHD"
+        ));
+
+        let other_provider = matching.replace("fuse.lingallery", "fuse.gvfsd-fuse");
+        assert!(!super::is_lingallery_mountinfo(
+            &other_provider,
+            mount_path,
+            "R58X408CGHD"
+        ));
+
+        let other_device = super::is_lingallery_mountinfo(&matching, mount_path, "OTHER_SERIAL");
+        assert!(!other_device);
+
+        let other_mount_path = Path::new("/tmp/another-mount");
+        assert!(!super::is_lingallery_mountinfo(
+            &matching,
+            other_mount_path,
+            "R58X408CGHD"
+        ));
+    }
+
+    #[test]
+    fn mountinfo_path_escapes_kernel_whitespace_and_backslashes() {
+        let path = Path::new("/tmp/phone data\\backup\\tname");
+        assert_eq!(
+            super::escape_mountinfo_path(path),
+            "/tmp/phone\\040data\\134backup\\134tname"
+        );
+    }
+
+    #[test]
     fn fuse_conf_requires_an_uncommented_user_allow_other_directive() {
         assert!(super::fuse_conf_allows_allow_other(
             "# user_allow_other\nuser_allow_other\n"
@@ -2030,7 +2133,13 @@ mod tests {
 
     #[test]
     fn gallery_fuse_config_enables_auto_unmount_only_when_permitted() {
-        let enabled = super::gallery_fuse_config(true);
+        let enabled = super::gallery_fuse_config(true, "R58X408CGHD");
+        assert!(enabled.mount_options.contains(&MountOption::FSName(
+            super::gallery_fuse_source("R58X408CGHD")
+        )));
+        assert!(enabled
+            .mount_options
+            .contains(&MountOption::Subtype("lingallery".to_string())));
         assert!(enabled.mount_options.contains(&MountOption::RO));
         assert!(enabled.mount_options.contains(&MountOption::NoExec));
         assert!(enabled.mount_options.contains(&MountOption::AutoUnmount));
@@ -2038,7 +2147,7 @@ mod tests {
         assert_eq!(enabled.n_threads, Some(4));
         assert!(!enabled.clone_fd);
 
-        let fallback = super::gallery_fuse_config(false);
+        let fallback = super::gallery_fuse_config(false, "R58X408CGHD");
         assert!(fallback.mount_options.contains(&MountOption::RO));
         assert!(fallback.mount_options.contains(&MountOption::NoExec));
         assert!(!fallback.mount_options.contains(&MountOption::AutoUnmount));
