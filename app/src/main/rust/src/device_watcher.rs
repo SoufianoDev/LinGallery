@@ -133,6 +133,11 @@ fn poll_once() {
                 }
             }
 
+            if !already_mounted && mtp_bridge::has_active_mount_transaction(serial) {
+                FAST_POLL_COUNTER.lock().unwrap().remove(serial);
+                continue;
+            }
+
             // Device is known but not mounted (or stale mount).
             // Use FAST_POLL_COUNTER to avoid rapid-fire detection loops
             // that occur during transient reconnections (e.g. phone briefly

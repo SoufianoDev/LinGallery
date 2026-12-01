@@ -266,6 +266,13 @@ fn unmount_gallery_session(
     }
 }
 
+pub(crate) fn has_active_mount_transaction(serial: &str) -> bool {
+    CANCEL_FLAGS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .contains_key(serial)
+}
+
 pub fn cancel_device_io(serial: &str) {
     cancel_device_io_for_serial(serial, false);
 }
@@ -1936,6 +1943,25 @@ pub fn notify_device_error(env: &mut JNIEnv, serial: &str, message: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mount_transaction_registry_tracks_unpublished_transactions() {
+        let serial = format!("__lingallery_test_{}_{}", std::process::id(), std::thread::current().name().unwrap_or("test"));
+        assert!(!super::has_active_mount_transaction(&serial));
+
+        super::CANCEL_FLAGS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(serial.clone(), Arc::new(AtomicBool::new(false)));
+
+        assert!(super::has_active_mount_transaction(&serial));
+
+        super::CANCEL_FLAGS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&serial);
+        assert!(!super::has_active_mount_transaction(&serial));
+    }
+
     #[test]
     fn fuse_waiting_count_parses_kernel_counter_and_rejects_invalid_values() {
         assert_eq!(super::parse_fuse_waiting_count("3\n"), Some(3));
