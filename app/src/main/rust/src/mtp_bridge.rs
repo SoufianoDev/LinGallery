@@ -351,11 +351,37 @@ fn unmount_gallery_session(
     }
 }
 
+struct MountTransactionLease {
+    serial: String,
+}
+
+impl Drop for MountTransactionLease {
+    fn drop(&mut self) {
+        ACTIVE_MOUNT_TRANSACTIONS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.serial);
+    }
+}
+
+fn begin_mount_transaction(serial: &str) -> Option<Arc<MountTransactionLease>> {
+    let mut active = ACTIVE_MOUNT_TRANSACTIONS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if !active.insert(serial.to_string()) {
+        return None;
+    }
+
+    Some(Arc::new(MountTransactionLease {
+        serial: serial.to_string(),
+    }))
+}
+
 pub(crate) fn has_active_mount_transaction(serial: &str) -> bool {
-    CANCEL_FLAGS
+    ACTIVE_MOUNT_TRANSACTIONS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .contains_key(serial)
+        .contains(serial)
 }
 
 pub fn cancel_device_io(serial: &str) {
@@ -757,6 +783,9 @@ static CANCEL_FLAGS: std::sync::LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>
 static GIO_CANCELLABLES: std::sync::LazyLock<Mutex<HashMap<String, gio::Cancellable>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+static ACTIVE_MOUNT_TRANSACTIONS: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
 static TRACING_INIT: Once = Once::new();
 
 fn is_skipped_folder(name: &str) -> bool {
@@ -846,16 +875,20 @@ trait DirectoryProvider: Send + Sync {
     fn enumerate(&self, uri: String, cancellable: gio::Cancellable) -> DirectoryFuture<'_>;
 }
 
-struct GvfsProvider;
+struct GvfsProvider {
+    mount_transaction: Option<Arc<MountTransactionLease>>,
+}
 
 impl DirectoryProvider for GvfsProvider {
     fn enumerate(&self, uri: String, cancellable: gio::Cancellable) -> DirectoryFuture<'_> {
+        let mount_transaction = self.mount_transaction.clone();
         Box::pin(async move {
             let permit = Arc::clone(mtp_io_sem())
                 .acquire_owned()
                 .await
                 .map_err(|error| format!("MTP I/O limiter closed: {error}"))?;
             spawn_mtp_blocking(permit, move || {
+                let _mount_transaction = mount_transaction;
                 gvfs_mtp::enumerate_children(&uri, &cancellable)
             })
             .await
@@ -1128,7 +1161,7 @@ fn indexing_thread(
             }
             let offset = all_records.len();
             match pits_index_storage(
-                Arc::new(GvfsProvider),
+                Arc::new(GvfsProvider { mount_transaction: None }),
                 storage,
                 &mount_path,
                 cancellable.clone(),
@@ -1568,6 +1601,15 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
         Err(_) => return MTP_ERR_GENERIC,
     };
 
+    let Some(mount_transaction) = begin_mount_transaction(&serial) else {
+        lin_log!(
+            crate::lin_logger::LEVEL_WARN,
+            "mtp_bridge",
+            "A mount transaction is already active for {}; refusing an overlapping attempt",
+            serial
+        );
+        return MTP_ERR_GENERIC;
+    };
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancellable = gio::Cancellable::new();
 
@@ -1621,10 +1663,13 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
             serial,
             provider.root_uri
         );
+        let root_provider = GvfsProvider {
+            mount_transaction: Some(Arc::clone(&mount_transaction)),
+        };
         let root_entries = match tokio::time::timeout(
             MTP_ROOT_ENUMERATION_TIMEOUT,
             enumerate_directory(
-                &GvfsProvider,
+                &root_provider,
                 provider.root_uri.clone(),
                 cancellable.clone(),
             ),
@@ -2048,25 +2093,48 @@ pub fn notify_device_error(env: &mut JNIEnv, serial: &str, message: &str) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn mount_transaction_registry_tracks_unpublished_transactions() {
-        let serial = format!(
-            "__lingallery_test_{}_{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
-        );
+    fn mount_transaction_registry_rejects_overlapping_transactions() {
+        let serial = format!("__lingallery_test_{}", std::process::id());
         assert!(!super::has_active_mount_transaction(&serial));
 
-        super::CANCEL_FLAGS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(serial.clone(), Arc::new(AtomicBool::new(false)));
-
+        let transaction = super::begin_mount_transaction(&serial)
+            .expect("the first mount transaction should be accepted");
         assert!(super::has_active_mount_transaction(&serial));
+        assert!(super::begin_mount_transaction(&serial).is_none());
 
-        super::CANCEL_FLAGS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&serial);
+        drop(transaction);
+        assert!(!super::has_active_mount_transaction(&serial));
+    }
+
+    #[test]
+    fn mount_transaction_remains_active_until_detached_gio_worker_exits() {
+        let serial = format!("__lingallery_worker_test_{}", std::process::id());
+        let transaction = super::begin_mount_transaction(&serial)
+            .expect("the mount transaction should be registered");
+
+        mtp_runtime().block_on(async {
+            let semaphore = Arc::new(Semaphore::new(1));
+            let permit = Arc::clone(&semaphore).acquire_owned().await.unwrap();
+            let worker_transaction = Arc::clone(&transaction);
+            let (started_sender, started_receiver) = mpsc::sync_channel(1);
+            let (release_sender, release_receiver) = mpsc::sync_channel(1);
+            let worker = super::spawn_mtp_blocking(permit, move || {
+                let _transaction = worker_transaction;
+                started_sender.send(()).unwrap();
+                let _ = release_receiver.recv();
+            });
+
+            started_receiver
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the blocking GIO worker should start");
+            drop(transaction);
+            assert!(super::has_active_mount_transaction(&serial));
+            assert!(super::begin_mount_transaction(&serial).is_none());
+
+            release_sender.send(()).unwrap();
+            worker.await.unwrap();
+        });
+
         assert!(!super::has_active_mount_transaction(&serial));
     }
 
