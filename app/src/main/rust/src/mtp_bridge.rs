@@ -119,13 +119,28 @@ fn escape_mountinfo_path(path: &Path) -> String {
     escaped
 }
 
+fn parse_mountinfo_device(value: &str) -> Option<u64> {
+    let (major, minor) = value.split_once(':')?;
+    let major = major.parse::<u64>().ok()?;
+    let minor = minor.parse::<u64>().ok()?;
+    if major > 0x0fff || minor > 0x0f_ffff {
+        return None;
+    }
+
+    // Linux new_encode_dev(): match the st_dev value returned by stat(2).
+    Some((minor & 0xff) | (major << 8) | ((minor & 0x0f_ff00) << 12))
+}
+
 fn is_lingallery_mountinfo_entry(
     line: &str,
     expected_mount_path: &str,
     expected_source: &str,
+    expected_device: u64,
 ) -> bool {
     let fields: Vec<&str> = line.split_whitespace().collect();
-    if fields.get(4).copied() != Some(expected_mount_path) {
+    if fields.get(2).and_then(|value| parse_mountinfo_device(value)) != Some(expected_device)
+        || fields.get(4).copied() != Some(expected_mount_path)
+    {
         return false;
     }
 
@@ -137,26 +152,36 @@ fn is_lingallery_mountinfo_entry(
         && fields.get(separator + 2).copied() == Some(expected_source)
 }
 
-fn is_lingallery_mountinfo(contents: &str, mount_path: &Path, serial: &str) -> bool {
+fn is_lingallery_mountinfo(
+    contents: &str,
+    mount_path: &Path,
+    serial: &str,
+    expected_device: u64,
+) -> bool {
     let expected_mount_path = escape_mountinfo_path(mount_path);
     let expected_source = gallery_fuse_source(serial);
-    contents
-        .lines()
-        .any(|line| is_lingallery_mountinfo_entry(line, &expected_mount_path, &expected_source))
+    contents.lines().any(|line| {
+        is_lingallery_mountinfo_entry(
+            line,
+            &expected_mount_path,
+            &expected_source,
+            expected_device,
+        )
+    })
 }
 
 #[cfg(target_os = "linux")]
 fn fuse_connection_id(mount_path: &Path, serial: &str) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
 
+    let metadata = std::fs::metadata(mount_path).ok()?;
+    let device_id = metadata.dev();
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    if !is_lingallery_mountinfo(&mountinfo, mount_path, serial) {
+    if !is_lingallery_mountinfo(&mountinfo, mount_path, serial, device_id) {
         return None;
     }
 
-    std::fs::metadata(mount_path)
-        .ok()
-        .map(|metadata| metadata.dev())
+    Some(device_id)
 }
 
 fn parse_fuse_waiting_count(value: &str) -> Option<usize> {
@@ -2087,25 +2112,50 @@ mod tests {
         assert!(super::is_lingallery_mountinfo(
             &matching,
             mount_path,
-            "R58X408CGHD"
+            "R58X408CGHD",
+            51
         ));
 
         let other_provider = matching.replace("fuse.lingallery", "fuse.gvfsd-fuse");
         assert!(!super::is_lingallery_mountinfo(
             &other_provider,
             mount_path,
-            "R58X408CGHD"
+            "R58X408CGHD",
+            51
         ));
 
-        let other_device = super::is_lingallery_mountinfo(&matching, mount_path, "OTHER_SERIAL");
+        let other_device = super::is_lingallery_mountinfo(
+            &matching,
+            mount_path,
+            "OTHER_SERIAL",
+            51,
+        );
         assert!(!other_device);
 
         let other_mount_path = Path::new("/tmp/another-mount");
         assert!(!super::is_lingallery_mountinfo(
             &matching,
             other_mount_path,
-            "R58X408CGHD"
+            "R58X408CGHD",
+            51
         ));
+
+        assert!(!super::is_lingallery_mountinfo(
+            &matching,
+            mount_path,
+            "R58X408CGHD",
+            52
+        ));
+    }
+
+    #[test]
+    fn mountinfo_device_numbers_match_linux_stat_encoding() {
+        assert_eq!(super::parse_mountinfo_device("0:51"), Some(51));
+        assert_eq!(super::parse_mountinfo_device("8:1"), Some(2049));
+        assert_eq!(super::parse_mountinfo_device("259:65535"), Some(268_435_455));
+        assert_eq!(super::parse_mountinfo_device("bad"), None);
+        assert_eq!(super::parse_mountinfo_device("4096:1"), None);
+        assert_eq!(super::parse_mountinfo_device("8:1048576"), None);
     }
 
     #[test]
