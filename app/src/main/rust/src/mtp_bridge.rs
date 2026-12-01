@@ -2152,7 +2152,7 @@ mod tests {
     fn mountinfo_device_numbers_match_linux_stat_encoding() {
         assert_eq!(super::parse_mountinfo_device("0:51"), Some(51));
         assert_eq!(super::parse_mountinfo_device("8:1"), Some(2049));
-        assert_eq!(super::parse_mountinfo_device("259:65535"), Some(268_435_455));
+        assert_eq!(super::parse_mountinfo_device("259:65535"), Some(267_453_439));
         assert_eq!(super::parse_mountinfo_device("bad"), None);
         assert_eq!(super::parse_mountinfo_device("4096:1"), None);
         assert_eq!(super::parse_mountinfo_device("8:1048576"), None);
