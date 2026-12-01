@@ -1612,15 +1612,6 @@ pub extern "system" fn Java_com_soufianodev_lingallery_native_mtp_NativeMtpBridg
             }
         };
 
-        let unmount_lock = fuse_unmount_lock(&serial);
-        let _unmount_guard = unmount_lock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        FUSE_UNMOUNT_RESULTS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&serial);
-
         // Serialize publication of the newly created session with teardown.
         // If disconnect/shutdown won the race while Session::spawn was running,
         // dispose this session here instead of publishing a mount after cleanup.
