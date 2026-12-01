@@ -1161,7 +1161,9 @@ fn indexing_thread(
             }
             let offset = all_records.len();
             match pits_index_storage(
-                Arc::new(GvfsProvider { mount_transaction: None }),
+                Arc::new(GvfsProvider {
+                    mount_transaction: None,
+                }),
                 storage,
                 &mount_path,
                 cancellable.clone(),
